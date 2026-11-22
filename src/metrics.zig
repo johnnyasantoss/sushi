@@ -62,7 +62,8 @@ pub const Metrics = struct {
     // Latency histograms (observe in nanoseconds; rendered as seconds)
     ttft_ns: Histogram(10), // time to first token
     e2e_latency_ns: Histogram(10), // end-to-end request latency
-    prefill_time_ns: Histogram(10), // prefill phase
+    prefill_time_ns: Histogram(10), // full prefill phase, including cache restore
+    prefill_forward_time_ns: Histogram(10), // forwarding new prompt tokens, excluding cache restore
     decode_time_ns: Histogram(10), // decode phase
 
     // Per-request token histograms (raw counts)
@@ -139,6 +140,7 @@ pub const Metrics = struct {
             .ttft_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
             .e2e_latency_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
             .prefill_time_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
+            .prefill_forward_time_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
             .decode_time_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
             .prompt_tokens_hist = Histogram(8).init(TOKEN_BOUNDS),
             .output_tokens_hist = Histogram(8).init(TOKEN_BOUNDS),
@@ -241,6 +243,13 @@ pub const Metrics = struct {
         self.prompt_tokens_hist.observe(@as(u64, prompt_tokens));
         self.output_tokens_hist.observe(@as(u64, completion_tokens));
     }
+
+    /// Record active prompt-forward time for a successful request, excluding prefix-cache restore.
+    /// Called beside `recordRequest`, which owns the success decision and full-phase latency histogram.
+    pub fn recordPrefillForwardTime(self: *Metrics, prefill_ns: u64, restore_ns: u64) void {
+        const forward_ns = prefill_ns -| restore_ns;
+        if (forward_ns > 0) self.prefill_forward_time_ns.observe(forward_ns);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -295,6 +304,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeHistogram(w, "vllm:time_to_first_token_seconds", "Time to first token in seconds", &m.ttft_ns, ns_to_s);
     try writeHistogram(w, "vllm:e2e_request_latency_seconds", "End-to-end request latency in seconds", &m.e2e_latency_ns, ns_to_s);
     try writeHistogram(w, "vllm:request_prefill_time_seconds", "Prefill phase latency in seconds", &m.prefill_time_ns, ns_to_s);
+    try writeHistogram(w, "sushi:prefill_forward_time_seconds", "Time spent forwarding new prompt tokens, excluding prefix-cache restore", &m.prefill_forward_time_ns, ns_to_s);
     try writeHistogram(w, "vllm:request_decode_time_seconds", "Decode phase latency in seconds", &m.decode_time_ns, ns_to_s);
 
     // --- Token-count histograms (raw counts, scale = 1.0) ---
@@ -502,6 +512,8 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
     try w.print(",", .{});
     try writeHistogramJson(w, "prefill_time_seconds", &m.prefill_time_ns, ns_to_s);
     try w.print(",", .{});
+    try writeHistogramJson(w, "prefill_forward_time_seconds", &m.prefill_forward_time_ns, ns_to_s);
+    try w.print(",", .{});
     try writeHistogramJson(w, "decode_time_seconds", &m.decode_time_ns, ns_to_s);
     try w.print(",", .{});
     try writeHistogramJson(w, "prompt_tokens", &m.prompt_tokens_hist, 1.0);
@@ -702,12 +714,12 @@ test "prefill throughput must exclude cache-restored tokens" {
     const testing = std.testing;
     // `prompt_tokens_total` counts the FULL prompt, including tokens the hot
     // prefix cache restored without forwarding them. Dividing that by
-    // `prefill_time_seconds` (which only ticks for work actually done) inflates
-    // prefill tok/s by prompt/(prompt-cached). Live 2026-07-09: a 35B MoE with
-    // a 91% token-level cache hit rate reported 9.8K tok/s where the server's
-    // own log line said ~220-1100. The panel needs the FORWARDED token count.
+    // `prefill_time_seconds` records the full phase, including cache restore.
+    // The speed average uses a separate forward-only duration so restore time
+    // is excluded while idle time remains excluded as well.
     var m = Metrics.init();
     m.recordRequest(.success, 1_000_000, 100_000_000, 500_000_000, 1000, 50, 900);
+    m.recordPrefillForwardTime(100_000_000, 90_000_000);
 
     // vLLM semantics preserved: every prompt token is billed.
     try testing.expectEqual(@as(u64, 1000), m.prompt_tokens_total.load());
@@ -723,11 +735,13 @@ test "prefill throughput must exclude cache-restored tokens" {
 
     // A cold request (no cache hit) forwards everything.
     m.recordRequest(.success, 1_000_000, 100_000_000, 500_000_000, 400, 10, 0);
+    m.recordPrefillForwardTime(100_000_000, 0);
     try testing.expectEqual(@as(u64, 500), m.prefill_tokens_total.load());
     try testing.expectEqual(@as(u64, 900), m.prefix_cache_tokens_total.load());
 
     // Degenerate: cached >= prompt must saturate (restore 10, not 99) and never wrap.
     m.recordRequest(.success, 1_000_000, 100_000_000, 500_000_000, 10, 1, 99);
+    m.recordPrefillForwardTime(100_000_000, 100_000_000);
     try testing.expectEqual(@as(u64, 500), m.prefill_tokens_total.load());
     try testing.expectEqual(@as(u64, 910), m.prefix_cache_tokens_total.load());
     // Invariant survives the saturation.
@@ -735,12 +749,15 @@ test "prefill throughput must exclude cache-restored tokens" {
         m.prompt_tokens_total.load(),
         m.prefill_tokens_total.load() + m.prefix_cache_tokens_total.load(),
     );
+    try testing.expectEqual(@as(u64, 110_000_000), m.prefill_forward_time_ns.sum.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2), m.prefill_forward_time_ns.count.load(.monotonic));
 
     var buf: [16384]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:prefill_tokens_total 500") != null);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:prefix_cache_tokens_total 910") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:prefill_forward_time_seconds_sum 0.11") != null);
 
     // The index panel polls /metrics.json and divides by `prefill_tokens_total`.
     var jbuf: [8192]u8 = undefined;
@@ -749,6 +766,7 @@ test "prefill throughput must exclude cache-restored tokens" {
     const j = jw.buffered();
     try testing.expect(std.mem.indexOf(u8, j, "\"prefill_tokens_total\":500") != null);
     try testing.expect(std.mem.indexOf(u8, j, "\"prefix_cache_tokens_total\":910") != null);
+    try testing.expect(std.mem.indexOf(u8, j, "\"prefill_forward_time_seconds\":{\"count\":2,\"sum\":0.11") != null);
 }
 
 test "prefill progress is exposed live, not only at request completion" {
