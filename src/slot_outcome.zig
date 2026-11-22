@@ -371,6 +371,7 @@ fn logFinished(m: *metrics_mod.Metrics, slot: OutcomeView, end: request_log.End)
         .cached_tokens = cached,
         .generated_tokens = slot.completion_tokens,
         .prefill_ns = slot.prefill_ns,
+        .restore_ns = slot.restore_ns orelse 0,
         .decode_ns = slot.decode_ns,
         .end = end,
         .spec_mode = slot.spec_mode,
@@ -414,6 +415,7 @@ fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: OutcomeView, outcome: met
         slot.completion_tokens + if (h) |x| x.completion_tokens else 0,
         if (h) |x| x.cached_tokens else settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens),
     );
+    if (outcome == .success) m.recordPrefillForwardTime(slot.prefill_ns, slot.restore_ns orelse 0);
 }
 
 /// `finishSlot`'s count. A slot whose turn may continue after its thought (`Slot.may_continue`) ends as a request only
@@ -728,6 +730,7 @@ pub const OutcomeStub = struct {
     metrics_recorded: bool = false,
     first_token_ns: u64 = 5_000_000,
     prefill_ns: u64 = 4_000_000,
+    restore_ns: ?u64 = null,
     decode_ns: u64 = 20_000_000,
     prompt_tokens: u32 = 100,
     completion_tokens: u32 = 10,
@@ -1092,7 +1095,7 @@ test "outcome: the live gauge counts an EOS finish and an errored one once, each
 
 test "request log: a finished request is logged once with its split of computed and restored prompt tokens" {
     var m = metrics_mod.Metrics.init();
-    var s = OutcomeStub{ .cached_tokens = 30 };
+    var s = OutcomeStub{ .cached_tokens = 30, .restore_ns = 1_000_000 };
     s.finish(&m, "stop");
     s.complete();
     recordStubCleanup(&m, &s);
@@ -1110,7 +1113,9 @@ test "request log: a finished request is logged once with its split of computed 
     try testing.expectEqual(@as(i64, 30), row.get("cached_tokens").?.integer);
     try testing.expectEqual(@as(i64, 10), row.get("generated_tokens").?.integer);
     try testing.expectEqual(@as(f64, 0.004), row.get("prefill_seconds").?.float);
+    try testing.expectEqual(@as(f64, 0.001), row.get("restore_seconds").?.float);
     try testing.expectEqual(@as(f64, 0.02), row.get("decode_seconds").?.float);
+    try testing.expectEqual(@as(u64, 3_000_000), m.prefill_forward_time_ns.sum.load(.monotonic));
 }
 
 test "spec totals: a slot that errors mid-decode keeps its rounds once, in the totals and in its log row" {

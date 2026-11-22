@@ -107,6 +107,9 @@ On a 10-problem LiveCodeBench v6 slice (`n = 10`: `5 Medium`, `5 Hard`, **`128k`
 - **Faster model loads with no kernel compiles**: every Sushi Cooler kernel ships precompiled in `sushi.metallib`, and a repeat load of a pack makes its GPU pipelines from a cache on disk instead of compiling them, so Hy4-Flash STQ 2.25bpw is ready in 53 s on a first load (84 s before) and a repeat load compiles nothing; a repeat Hy4-Flash load also reads back its memory plans instead of recording them, so it is ready in seconds. The download grows by about 84 MB.
 - **The models folder picker says why a folder will not open**: a folder on an external drive that macOS privacy settings keep from sushi is no longer called "Not a folder"; the picker names the permission and where to allow it in System Settings, and a saved folder it cannot read is no longer swapped for a parent folder.
 - **DeepSeek-V4.1-Flash STQ 2.7bpw on 64 GB Macs**: `sushi pull` and `sushi list` count it as fitting from 64 GB, where its experts stream with `--expert-cache-bias` as Samuel Reed's guide shows; it is still recommended from 256 GB, where every expert stays resident.
+- **The dashboard plots prompt speed as a stream**: it draws sampled rates from server history instead of one point per
+  finished prompt. The tile shows the live rate during prefill and keeps the last sample afterward; its since-start mean
+  divides forwarded tokens by active forward time, excluding cache restore and idle.
 
 ---
 

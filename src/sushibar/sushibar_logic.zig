@@ -143,7 +143,7 @@ pub const Sample = struct {
     read: ?Read = null,
     /// The newest finished request that generated tokens: `generated_tokens / decode_seconds`.
     finished_tps: ?f64 = null,
-    /// The newest finished request's prompt speed: `prompt_tokens / prefill_seconds` (`prompt_tokens` excludes the restored).
+    /// The newest finished request's prompt speed: `prompt_tokens / (prefill_seconds - restore_seconds)` (`prompt_tokens` excludes the restored).
     finished_prefill_tps: ?f64 = null,
     newest_finished_ms: i64 = 0,
     mem_mb: ?u64 = null,
@@ -169,6 +169,7 @@ const Wire = struct {
         cached_tokens: u64 = 0,
         outcome: []const u8 = "",
         prefill_seconds: f64 = 0,
+        restore_seconds: f64 = 0,
         generated_tokens: u64 = 0,
         decode_seconds: f64 = 0,
     } = &.{},
@@ -213,7 +214,8 @@ pub fn parseMetrics(arena: std.mem.Allocator, body: []const u8) !Sample {
     var newest_prefill_ms: i64 = std.math.minInt(i64);
     for (wire.requests) |r| {
         out.newest_finished_ms = @max(out.newest_finished_ms, r.t_ms);
-        // `prompt_tokens` already excludes the restored ones; a mostly restored prompt says little about speed.
+        // `prompt_tokens` already excludes the restored ones; a mostly restored prompt says little about speed. The
+        // forward time is the prefill minus the restore of the saved part: the page reads the same speed.
         const computed = r.prompt_tokens;
         if (std.mem.eql(u8, r.outcome, "ok") and r.t_ms >= newest_prefill_ms and computed > 0 and r.cached_tokens <= computed and r.prefill_seconds > 0) {
             const tps = @as(f64, @floatFromInt(computed)) / r.prefill_seconds;
@@ -3037,18 +3039,19 @@ test "gui session: an ssh login has none" {
     try std.testing.expect(!guiSession(null, "/dev/ttys003"));
 }
 
-test "metrics: prefill speed is the row's computed prompt_tokens over its prefill time, as the web page reads it" {
+test "metrics: prefill speed is the row's computed prompt_tokens over the forward time, as the web page reads it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    // `prompt_tokens` is already prompt minus restored; a row that restored more than it computed feeds no speed.
+    // `prompt_tokens` is already prompt minus restored; a row that restored more than it computed feeds no speed, and
+    // neither does one whose forward time the restore ate whole.
     const warm =
         \\{"requests":[
-        \\{"t_ms":100,"prompt_tokens":600,"cached_tokens":400,"prefill_seconds":0.5,"generated_tokens":5,"decode_seconds":1,"outcome":"ok"},
-        \\{"t_ms":150,"prompt_tokens":100,"cached_tokens":900,"prefill_seconds":0.01,"generated_tokens":5,"decode_seconds":1,"outcome":"ok"},
-        \\{"t_ms":200,"prompt_tokens":5000,"cached_tokens":0,"prefill_seconds":0.1,"outcome":"cancelled"}]}
+        \\{"t_ms":100,"prompt_tokens":600,"cached_tokens":400,"prefill_seconds":0.5,"restore_seconds":0.3,"generated_tokens":5,"decode_seconds":1,"outcome":"ok"},
+        \\{"t_ms":150,"prompt_tokens":100,"cached_tokens":900,"prefill_seconds":0.01,"restore_seconds":0.01,"generated_tokens":5,"decode_seconds":1,"outcome":"ok"},
+        \\{"t_ms":200,"prompt_tokens":5000,"cached_tokens":0,"prefill_seconds":0.1,"restore_seconds":0.1,"generated_tokens":10,"decode_seconds":1,"outcome":"ok"}]}
     ;
     const s = try parseMetrics(arena.allocator(), warm);
-    try std.testing.expectApproxEqAbs(@as(f64, 1200), s.finished_prefill_tps.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 3000), s.finished_prefill_tps.?, 1e-9);
     const all_cached =
         \\{"requests":[{"t_ms":100,"prompt_tokens":0,"cached_tokens":1000,"prefill_seconds":0.01,"outcome":"ok"}]}
     ;

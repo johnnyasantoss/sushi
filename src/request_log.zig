@@ -28,6 +28,8 @@ pub const Entry = struct {
     cached_tokens: u32,
     generated_tokens: u32,
     prefill_ns: u64,
+    /// The prefix lookup-and-restore part of `prefill_ns`; 0 when no lookup ran.
+    restore_ns: u64 = 0,
     decode_ns: u64,
     end: End,
     /// What speculation did for this request; `.none` when nothing drafted.
@@ -90,11 +92,12 @@ pub fn Ring(comptime cap: usize) type {
                 if (e.t_ms <= since_ms) continue;
                 try w.print("{s}{{\"request_id\":{d},\"model\":", .{ if (first) "" else ",", e.request_id });
                 try json_text.write(w, e.model());
-                try w.print(",\"t_ms\":{d},\"prompt_tokens\":{d},\"cached_tokens\":{d},\"prefill_seconds\":{d:.6},\"generated_tokens\":{d},\"decode_seconds\":{d:.6},\"outcome\":\"{s}\"", .{
+                try w.print(",\"t_ms\":{d},\"prompt_tokens\":{d},\"cached_tokens\":{d},\"prefill_seconds\":{d:.6},\"restore_seconds\":{d:.6},\"generated_tokens\":{d},\"decode_seconds\":{d:.6},\"outcome\":\"{s}\"", .{
                     e.t_ms,
                     e.prompt_tokens,
                     e.cached_tokens,
                     @as(f64, @floatFromInt(e.prefill_ns)) * ns_to_s,
+                    @as(f64, @floatFromInt(e.restore_ns)) * ns_to_s,
                     e.generated_tokens,
                     @as(f64, @floatFromInt(e.decode_ns)) * ns_to_s,
                     outcomeName(e.end),
@@ -115,7 +118,7 @@ fn outcomeName(end: End) []const u8 {
 const testing = std.testing;
 
 fn entry(id: u64, t: i64, model: []const u8) Entry {
-    var e: Entry = .{ .request_id = id, .t_ms = t, .prompt_tokens = 10, .cached_tokens = 5, .generated_tokens = 7, .prefill_ns = 250_000_000, .decode_ns = 1_500_000_000, .end = .ok };
+    var e: Entry = .{ .request_id = id, .t_ms = t, .prompt_tokens = 10, .cached_tokens = 5, .generated_tokens = 7, .prefill_ns = 250_000_000, .restore_ns = 100_000_000, .decode_ns = 1_500_000_000, .end = .ok };
     e.setModel(model);
     return e;
 }
@@ -143,6 +146,7 @@ test "request log: an entry renders every field, the times in seconds" {
     try testing.expectEqual(@as(i64, 10), row.get("prompt_tokens").?.integer);
     try testing.expectEqual(@as(i64, 5), row.get("cached_tokens").?.integer);
     try testing.expectEqual(@as(f64, 0.25), row.get("prefill_seconds").?.float);
+    try testing.expectEqual(@as(f64, 0.1), row.get("restore_seconds").?.float);
     try testing.expectEqual(@as(i64, 7), row.get("generated_tokens").?.integer);
     try testing.expectEqual(@as(f64, 1.5), row.get("decode_seconds").?.float);
     try testing.expectEqualStrings("cancelled", row.get("outcome").?.string);
