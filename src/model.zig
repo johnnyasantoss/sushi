@@ -1375,6 +1375,7 @@ pub const ModelConfig = struct {
     /// `ctx.ssm_entries`.
     pub fn needsSsmEntries(self: *const ModelConfig) bool {
         if (self.fact("kda_state")) return false; // the state belongs to the request
+        if (self.fact("conv_window")) return true; // the short-conv window rides the entries, not an interval
         return self.full_attention_interval > 0;
     }
 
