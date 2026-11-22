@@ -47,6 +47,8 @@ pub const Family = enum {
     deepseek_v41,
     glm5_next,
     hy_v4_flash,
+    qwen3_5,
+    inkling2_loop,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;

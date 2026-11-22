@@ -1,17 +1,23 @@
 //! Inkling-2-Mini's chat face: the effort words its template takes (`arch/chat.zig` reads it).
 const eff = @import("../effort.zig");
+const arch_chat = @import("../arch/chat.zig");
 
 pub const model_types = [_][]const u8{ "inkling2_loop", "inkling2_loop_text" };
 
 pub const fixtures = @import("inkling2_fixtures.zig");
 
-/// The template maps its own words onto a 0..1 thinking scale: none (off), minimal, low, medium, high (its default),
-/// xhigh and max. Every row sends a word the `effort_map` knows; the off row sends `none` (scale 0.0).
-pub const effort: eff.Offer = .{ .table = eff.makeSpec("inkling2_loop", "Inkling-2-Mini", &.{ .off, .minimal, .low, .medium, .high, .xhigh, .max }, &.{}, true, .{ .default = .high, .rows = .{
-    .{ .offered = true, .sends = .{ .word = .off } },
+// The checkpoint's template sorts tool-call arguments with `dictsort`, which the engine cannot parse; the fixture
+// is the same template on the engine's vocabulary (`keys() | sort` renders the same bytes), pinned to the encoder.
+pub const pin: arch_chat.Pin = .{ .template = @embedFile("../fixtures/inkling2_chat_template.jinja"), .image_placeholder = null };
+
+/// The template reads `reasoning_effort` on sushi's ladder dialect, so the served words are low (0.2), medium (0.7)
+/// and xhigh (0.99); high and max fold to xhigh. The template's own `none`, `minimal` and `high` spellings are not
+/// reachable in this dialect, and it never reads `enable_thinking`: thinking off is not served.
+pub const effort: eff.Offer = .{ .table = eff.makeSpec("inkling2_loop", "Inkling-2-Mini", &.{ .low, .medium, .xhigh }, &.{}, false, .{ .default = .high, .rows = .{
+    .{ .offered = false },
     .{ .offered = true, .sends = .{ .word = .low } },
     .{ .offered = true, .sends = .{ .word = .medium } },
-    .{ .offered = true, .sends = .{ .word = .high } },
+    .{ .offered = false, .sends = .{ .word = .xhigh }, .fold_to = .xhigh },
     .{ .offered = true, .sends = .{ .word = .xhigh } },
-    .{ .offered = true, .sends = .{ .word = .max } },
+    .{ .offered = false, .sends = .{ .word = .xhigh }, .fold_to = .xhigh },
 } }) };

@@ -10,6 +10,7 @@ const admission = @import("../arch/admission.zig");
 const inkling2_forward = @import("inkling2_forward.zig");
 const inkling2_state = @import("inkling2_state.zig");
 const inkling2_config = @import("inkling2_config.zig");
+const inkling2_engine = @import("inkling2_engine.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -36,7 +37,8 @@ pub const config_types = [_][]const u8{ "inkling2_loop", "inkling2_loop_text" };
 pub const discovery_types = config_types;
 pub const config_facts: arch_config.Facts = .{
     .thinks_by_default = true,
-    .thinking_off_checkpoint = true,
+    .thinking_off_checkpoint = false,
+    .renders_own_chat_template = true,
     .no_mtp_head = true,
     .mtp_unserved = true,
     .skips_mtp_weights_when_off = true,
@@ -44,6 +46,7 @@ pub const config_facts: arch_config.Facts = .{
     .serves_video = false,
     .prefill_start_width = 2048,
     .expert_source = .none,
+    .reads_own_source = true,
     .dflash_by_flag = false,
     .chip_capped_drafter_block = false,
     .sushi_quant_memory_bill = true,
@@ -60,10 +63,12 @@ pub const chat = @import("inkling2_chat.zig"); // slot:chat
 pub const kld = @import("inkling2_kld.zig");
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
-    return Trunk.initTrunk(io, allocator, config, weights, s);
+    _ = io; // The bring-up binds the shell trunk itself; no generic trunk can read this pack's naming.
+    return inkling2_engine.initInkling2(allocator, config, weights, s);
 }
 
 pub fn deinit(xfm: Model) void {
+    xfm.arch_state.inkling2.deinit(xfm.allocator);
     xfm.deinitTrunk();
 }
 
