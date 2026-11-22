@@ -53,6 +53,22 @@ fn boundF32(weights: *const Weights, name: []const u8, s: mlx.mlx_stream) !mlx.m
     return f;
 }
 
+/// An as-stored f32 block query (step 5): a stored `(dim,)` vector is reshaped to `(1, dim)`
+/// so every query reads as rows × dim; a stored `(rows, dim)` block query passes through.
+fn boundQuery(weights: *const Weights, name: []const u8, s: mlx.mlx_stream) !mlx.mlx_array {
+    const f = try boundF32(weights, name, s);
+    errdefer _ = mlx.mlx_array_free(f);
+    if (mlx.getShape(f).len == 1) {
+        const dim: c_int = mlx.getShape(f)[0];
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, f, &[_]c_int{ 1, dim }, 2, s));
+        _ = mlx.mlx_array_free(f);
+        return out;
+    }
+    return f;
+}
+
 /// A stored `[C,1,K]` short-conv weight as `[K,C]` f32 taps with row l = lag l. The reshape
 /// drops the singleton, the lag axis reverses (stored column j holds lag K−1−j — the conv1d
 /// kernel order), and the transpose lays the lags out as rows.
@@ -134,6 +150,15 @@ fn bindInkling2Layers(
         l.mlp_sconv.taps = try boundTaps(weights, try lname(&buf, i, ".mlp_sconv.weight"), s);
         l.mlp_sconv.static_scale = static_denom;
         l.mlp_norm = try boundF32(weights, try lname(&buf, i, ".mlp_norm.weight"), s);
+        // The attn_res block queries (step 5): `attn_queries.{i-1}` for every real layer
+        // above 0 (the pack ships none for layer 0), `mlp_queries.{i}` for all of them —
+        // as-stored f32, the (dim,) rows reshaped to (1, dim) at bind.
+        if (i > 0) {
+            const aname = try std.fmt.bufPrint(&buf, "model.llm.attn_res.attn_queries.{d}", .{i - 1});
+            l.attn_res.attn_query = try boundQuery(weights, aname, s);
+        }
+        const mname = try std.fmt.bufPrint(&buf, "model.llm.attn_res.mlp_queries.{d}", .{i});
+        l.attn_res.mlp_query = try boundQuery(weights, mname, s);
         // The loop controllers exist only on the core's real layers (pack: 6..17); the
         // forward reads `ctrl` on a pass2+ core visit.
         if (i >= @as(usize, c.loop.core_start) and i < @as(usize, c.loop.core_end)) {
@@ -192,6 +217,8 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
     // The loop's cross-pass message queries (top level in the pack, F32 stored).
     shell.arch_state.inkling2.middle_cycle_cross_pass_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_queries", s);
     shell.arch_state.inkling2.middle_cycle_cross_pass_kv_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_kv_queries", s);
+    // The attn_res output query (step 5, reference inkling2.cpp:489): the final mix's query.
+    shell.arch_state.inkling2.output_query = try boundQuery(weights, "model.llm.attn_res.output_query", s);
     {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -216,9 +243,10 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
                 }
             }
         }
-        // The loop controllers nest under `Layer` (the inline-for above sees only the top
-        // fields) and the cross-pass queries sit at the state's top level: append both
-        // explicitly so the load evaluates them with everything else.
+        // The loop controllers and the attn_res block queries nest under `Layer` (the
+        // inline-for above sees only the top fields) and the cross-pass queries and the
+        // output query sit at the state's top level: append all of them explicitly so
+        // the load evaluates them with everything else.
         for (st.layers) |*l| {
             inline for (.{ "attn", "k", "v", "mlp" }) |mn| {
                 const cm = @field(l.ctrl, mn);
@@ -226,9 +254,12 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
                 if (cm.gain.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, cm.gain);
                 if (cm.forget.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, cm.forget);
             }
+            if (l.attn_res.attn_query.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, l.attn_res.attn_query);
+            if (l.attn_res.mlp_query.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, l.attn_res.mlp_query);
         }
         if (st.middle_cycle_cross_pass_queries.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.middle_cycle_cross_pass_queries);
         if (st.middle_cycle_cross_pass_kv_queries.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.middle_cycle_cross_pass_kv_queries);
+        if (st.output_query.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.output_query);
         if (st.ones_v.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.ones_v);
         if (st.hist_zeros.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.hist_zeros);
         try mlx.check(mlx.mlx_eval(vec));

@@ -1,4 +1,5 @@
-//! Inkling-2-Mini forward (steps 3–4: the relative-position attention and the looped core).
+//! Inkling-2-Mini forward (steps 3–5: the relative-position attention, the looped core and
+//! the `attn_res` block query mix).
 //! Every loop-expanded visit norms its input (one shared norm on a local layer without loop
 //! messages, three on a local layer with them and always three on a full one), runs the split
 //! q/k/v/R/t projections, convolves k/v and the gated output over the entry's history window,
@@ -6,9 +7,10 @@
 //! the attention residual — the first visit of an `attn_res` block starting a fresh stream,
 //! later ones adding into it. The loop core saves the prelude state at its first visit,
 //! restarts every later pass from it and mixes the previous pass's blocks into the attention
-//! inputs as controller-gated messages; the `attn_res` mix (5) and the routed experts (6) land
-//! in their own steps: until then a layer's FFN passes its residual through untouched and the
-//! ffn-post history channel stays zeros.
+//! inputs as controller-gated messages; the `attn_res` mix (5) re-derives the attention inputs
+//! from the block outputs on a real layer above 0 and mixes the output query into the head's
+//! input. The routed experts (6) land in their own step: until then a layer's FFN passes its
+//! residual through untouched and the ffn-post history channel stays zeros.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
@@ -148,14 +150,15 @@ fn messageRow(s: mlx.mlx_stream, m: mlx.mlx_array, j: usize) !mlx.mlx_array {
 }
 
 /// Attention over the depth (reference inkling2.cpp:212-225): every bank state and
-/// `bank_last` normed as one `(n_states, S, dim)` block, scored against the two query rows
-/// with the `1/sqrt(dim)` kq_scale inside the softmax, and weighted back to `(2, S, dim)` f32.
+/// `bank_last` normed as one `(n_states, S, dim)` block, scored against the query's rows
+/// (2 for a cross-pass message, 1 or 3 for an `attn_res` mix) with the `1/sqrt(dim)`
+/// kq_scale inside the softmax, and weighted back to `(rows, S, dim)` f32.
 fn mix(
     self: *Trunk,
     s: mlx.mlx_stream,
     bank: []const mlx.mlx_array,
     bank_last: mlx.mlx_array, // (S, dim) f32
-    query: mlx.mlx_array, // (2, dim) f32
+    query: mlx.mlx_array, // (rows, dim) f32
     ones_dim: mlx.mlx_array, // (dim,) all-ones: the gamma-less state norm
     inv_sqrt: mlx.mlx_array, // (1,) 1/sqrt(dim): the softmax kq_scale
 ) !mlx.mlx_array {
@@ -409,14 +412,25 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
             messages[3] = try messageRow(s, m_attn, 1); // mlp — step 6 applies it (reference :460-464)
         }
 
-        // ── attention inputs: the stream three times; loop messages control each one
-        //    before its norm (reference :363-393) ──
+        // ── attention inputs: the stream three times, re-derived from the `attn_res`
+        //    block query mix on a real layer above 0 (step 5, reference :363-372), then
+        //    loop messages control each one before its norm (reference :374-393) ──
         const has_msg = messages[0] != null;
         var inputs = [_]mlx.mlx_array{ cur, cur, cur };
         var inputs_owned = [_]bool{ false, false, false };
         defer {
             for (inputs, inputs_owned) |a, o| {
                 if (o) _ = mlx.mlx_array_free(a);
+            }
+        }
+        if (real > 0) {
+            // reference :367-372: `mixed = mix(blocks, cur, attn_query)`; row 0 feeds all
+            // three inputs on a local layer (one row exists), row j (q, k, v) on a full one.
+            const mixed = try mix(self, s, blocks.items, cur, l.attn_res.attn_query, ones_dim, inv_sqrt);
+            defer _ = mlx.mlx_array_free(mixed);
+            for (0..3) |j| {
+                inputs[j] = try messageRow(s, mixed, if (local) 0 else j);
+                inputs_owned[j] = true;
             }
         }
         if (has_msg) {
@@ -674,6 +688,17 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         } else {
             cur = try add(s, inp, contrib);
         }
+    }
+
+    // ── final mix (step 5, reference inkling2.cpp:489): the output query mixes the block
+    //    outputs and the stream into the head's input — blocks is never empty (visit 0
+    //    always pushes), so every request takes this path ──
+    {
+        const mixed = try mix(self, s, blocks.items, cur, state.output_query, ones_dim, inv_sqrt);
+        defer _ = mlx.mlx_array_free(mixed);
+        const cur_m = try reshape(s, mixed, &[_]c_int{ rows, dim });
+        _ = mlx.mlx_array_free(cur);
+        cur = cur_m;
     }
 
     // ── final norm, then the capped head ──
