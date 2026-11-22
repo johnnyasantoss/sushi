@@ -1,16 +1,20 @@
-//! Inkling-2-Mini forward (step 3: the relative-position attention). Every loop-expanded visit
-//! norms its input (one shared norm on a local layer, three on a full one), runs the split
+//! Inkling-2-Mini forward (steps 3–4: the relative-position attention and the looped core).
+//! Every loop-expanded visit norms its input (one shared norm on a local layer without loop
+//! messages, three on a local layer with them and always three on a full one), runs the split
 //! q/k/v/R/t projections, convolves k/v and the gated output over the entry's history window,
 //! updates the visit's KV view, reads the padded bias table through `relAttention`, and pushes
 //! the attention residual — the first visit of an `attn_res` block starting a fresh stream,
-//! later ones adding into it. The loop core (4), the `attn_res` mix (5) and the routed experts
-//! (6) land in their own steps: until then a layer's FFN passes its residual through untouched
-//! and the ffn-post history channel stays zeros.
+//! later ones adding into it. The loop core saves the prelude state at its first visit,
+//! restarts every later pass from it and mixes the previous pass's blocks into the attention
+//! inputs as controller-gated messages; the `attn_res` mix (5) and the routed experts (6) land
+//! in their own steps: until then a layer's FFN passes its residual through untouched and the
+//! ffn-post history channel stays zeros.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const dflash = @import("../dflash.zig");
 const ink = @import("inkling2_attention.zig");
+const inkling2_state = @import("inkling2_state.zig");
 const Trunk = trunk.Trunk;
 const ForwardCtx = trunk.ForwardCtx;
 
@@ -95,6 +99,137 @@ fn concat(s: mlx.mlx_stream, parts: []const mlx.mlx_array, axis: c_int) !mlx.mlx
     return out;
 }
 
+// ── the looped core's helpers (step 4; reference inkling2.cpp:212-237) ──
+
+/// A second wrapper around `a`'s array: every snapshot held across statements owns its own
+/// handle — copying the struct would alias the ctx and double-free at the owners' ends.
+fn ownRef(a: mlx.mlx_array) !mlx.mlx_array {
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_array_set(&o, a));
+    return o;
+}
+
+fn tanh(s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_tanh(&out, a, s));
+    return out;
+}
+
+fn softmax(s: mlx.mlx_stream, a: mlx.mlx_array, axis: c_int) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_softmax_axis(&out, a, axis, false, s));
+    return out;
+}
+
+/// The two query rows `mix` reads out of a `(rows, dim)` cross-pass table.
+fn queryRows(s: mlx.mlx_stream, table: mlx.mlx_array, row: usize) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const r: c_int = @intCast(row);
+    const dim: c_int = @intCast(mlx.getShape(table)[1]);
+    try mlx.check(mlx.mlx_slice(&out, table, &[_]c_int{ r, 0 }, 2, &[_]c_int{ r + 2, dim }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    return out;
+}
+
+/// One message stream: row `j` of a `(2, S, dim)` mix result as a bare `(S, dim)` view.
+fn messageRow(s: mlx.mlx_stream, m: mlx.mlx_array, j: usize) !mlx.mlx_array {
+    const sh = mlx.getShape(m);
+    var sl = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sl);
+    const r: c_int = @intCast(j);
+    try mlx.check(mlx.mlx_slice(&sl, m, &[_]c_int{ r, 0, 0 }, 3, &[_]c_int{ r + 1, sh[1], sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, sl, &[_]c_int{ sh[1], sh[2] }, 2, s));
+    return out;
+}
+
+/// Attention over the depth (reference inkling2.cpp:212-225): every bank state and
+/// `bank_last` normed as one `(n_states, S, dim)` block, scored against the two query rows
+/// with the `1/sqrt(dim)` kq_scale inside the softmax, and weighted back to `(2, S, dim)` f32.
+fn mix(
+    self: *Trunk,
+    s: mlx.mlx_stream,
+    bank: []const mlx.mlx_array,
+    bank_last: mlx.mlx_array, // (S, dim) f32
+    query: mlx.mlx_array, // (2, dim) f32
+    ones_dim: mlx.mlx_array, // (dim,) all-ones: the gamma-less state norm
+    inv_sqrt: mlx.mlx_array, // (1,) 1/sqrt(dim): the softmax kq_scale
+) !mlx.mlx_array {
+    // states = every bank item in REVERSE push order, `bank_last` last (the reference
+    // prepends each block onto the running concat). Each block carries a leading size-1
+    // state axis so the concat builds (n_states, S, dim), not a flat (n_states*S, dim).
+    const sh = mlx.getShape(bank_last);
+    const blk = [_]c_int{ 1, sh[0], sh[1] };
+    var states = try reshape(s, bank_last, &blk);
+    defer _ = mlx.mlx_array_free(states);
+    for (bank) |b| {
+        const b3 = try reshape(s, b, &blk);
+        defer _ = mlx.mlx_array_free(b3);
+        const nxt = try concat(s, &[_]mlx.mlx_array{ b3, states }, 0);
+        _ = mlx.mlx_array_free(states);
+        states = nxt;
+    }
+    const normed = try self.rmsNorm(states, ones_dim);
+    _ = mlx.mlx_array_free(states);
+    states = normed;
+    // scores[s, t, q] = sum_d states[s,t,d] * query[q,d] / sqrt(dim)
+    const qt = try transpose(s, query, &[_]c_int{ 1, 0 });
+    defer _ = mlx.mlx_array_free(qt);
+    const scores = try matmul(s, states, qt);
+    defer _ = mlx.mlx_array_free(scores);
+    const scaled = try multiply(s, scores, inv_sqrt);
+    defer _ = mlx.mlx_array_free(scaled);
+    // softmax over the state axis per (query row, token), then weight the states back:
+    // (S, 2, n_states) @ (S, n_states, dim) batches over tokens -> (S, 2, dim)
+    const sw = try transpose(s, scaled, &[_]c_int{ 1, 2, 0 });
+    defer _ = mlx.mlx_array_free(sw);
+    const probs = try softmax(s, sw, 2);
+    defer _ = mlx.mlx_array_free(probs);
+    const states_t = try transpose(s, states, &[_]c_int{ 1, 0, 2 });
+    defer _ = mlx.mlx_array_free(states_t);
+    const out_t = try matmul(s, probs, states_t);
+    defer _ = mlx.mlx_array_free(out_t);
+    return try transpose(s, out_t, &[_]c_int{ 1, 0, 2 });
+}
+
+/// The loop message controller (reference inkling2.cpp:228-237): `h = D·rms([cur; message])`
+/// over the joined `(S, 2·dim)` stream, then `out = (1 − tanh(F·h))·cur + tanh(G·h)·message`.
+fn control(
+    self: *Trunk,
+    s: mlx.mlx_stream,
+    cur: mlx.mlx_array,
+    message: mlx.mlx_array, // (S, dim) f32
+    m: *const inkling2_state.State.CtrlModule,
+    ones_join: mlx.mlx_array, // (2·dim,) all-ones for the gamma-less join norm
+    ones_dim: mlx.mlx_array, // (dim,) all-ones: the (1 − forget) subtractand
+) !mlx.mlx_array {
+    const joined = try concat(s, &[_]mlx.mlx_array{ cur, message }, 1);
+    defer _ = mlx.mlx_array_free(joined);
+    const h0 = try self.rmsNorm(joined, ones_join);
+    defer _ = mlx.mlx_array_free(h0);
+    const h1 = try matmul(s, h0, m.down);
+    defer _ = mlx.mlx_array_free(h1);
+    const gain_w = try matmul(s, h1, m.gain);
+    defer _ = mlx.mlx_array_free(gain_w);
+    const gain = try tanh(s, gain_w);
+    defer _ = mlx.mlx_array_free(gain);
+    const forget_w = try matmul(s, h1, m.forget);
+    defer _ = mlx.mlx_array_free(forget_w);
+    const forget = try tanh(s, forget_w);
+    defer _ = mlx.mlx_array_free(forget);
+    const kept = try subtract(s, ones_dim, forget); // 1 − forget, the ones row broadcasts
+    defer _ = mlx.mlx_array_free(kept);
+    const kc = try multiply(s, kept, cur);
+    defer _ = mlx.mlx_array_free(kc);
+    const gm = try multiply(s, gain, message);
+    defer _ = mlx.mlx_array_free(gm);
+    return try add(s, kc, gm);
+}
+
 /// The `[rows, C]` history slice one convolution reads: a fresh view of `state.hist_zeros` on a
 /// new chunk (the `[visits, rows, C]` block), else of the entry's stored `[rows, C]` window.
 /// Always a NEW handle — `convolve` frees the one it is handed and replaces it with the next
@@ -169,22 +304,140 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     errdefer _ = mlx.mlx_array_free(ffn_zeros);
     try mlx.check(mlx.mlx_zeros(&ffn_zeros, &[_]c_int{ hrows, dim }, 2, .float32, s));
 
-    // The pre-attention snapshots the `attn_res` mix (step 5) reads; each appended snapshot is
-    // owned by the list and freed with it.
+    // The pre-attention snapshots the loop messages (step 4) and the `attn_res` mix (step 5)
+    // read; each appended snapshot is owned by the list and freed with it.
     var blocks: std.ArrayList(mlx.mlx_array) = .empty;
     defer {
         for (blocks.items) |a| _ = mlx.mlx_array_free(a);
         blocks.deinit(self.allocator);
     }
 
+    // ── the loop's cross-pass state (step 4): the prelude every core pass restarts from
+    //    and the previous pass's core blocks its messages mix over — every wrapper here is
+    //    owned by this forward and freed exactly once below ──
+    var prelude_blocks: std.ArrayList(mlx.mlx_array) = .empty;
+    var bank: std.ArrayList(mlx.mlx_array) = .empty;
+    var prelude_cur: mlx.mlx_array = .{ .ctx = null };
+    var bank_last: mlx.mlx_array = .{ .ctx = null };
+    defer {
+        for (prelude_blocks.items) |a| _ = mlx.mlx_array_free(a);
+        prelude_blocks.deinit(self.allocator);
+        for (bank.items) |a| _ = mlx.mlx_array_free(a);
+        bank.deinit(self.allocator);
+        if (prelude_cur.ctx != null) _ = mlx.mlx_array_free(prelude_cur);
+        if (bank_last.ctx != null) _ = mlx.mlx_array_free(bank_last);
+    }
+
+    // The gamma-less RMS weights the loop's norms take (the reference ships no gamma for
+    // either one) and the mix softmax's 1/sqrt(dim) kq_scale.
+    var ones_dim = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_dim);
+    try mlx.check(mlx.mlx_ones(&ones_dim, &[_]c_int{ dim }, 1, .float32, s));
+    var ones_join = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_join);
+    try mlx.check(mlx.mlx_ones(&ones_join, &[_]c_int{ 2 * dim }, 1, .float32, s));
+    const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+    const inv_sqrt = mlx.mlx_array_new_data(&kq_scale, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv_sqrt);
+
     for (0..visits) |v| {
         const real = c.realLayer(v);
         const l = &state.layers[real];
         const local = c.isLocal(real);
 
-        // ── input norms (reference: one shared norm on a local layer, three on a full one),
+        // ── the looped core (step 4, reference inkling2.cpp:307-351): pass 1 saves the
+        //    prelude state every later pass restarts from; passes 2+ bank the previous
+        //    pass's core blocks and mix them into this visit's messages ──
+        const pass = c.passOf(v);
+        var messages: [4]?mlx.mlx_array = .{ null, null, null, null };
+        defer {
+            for (messages) |m| {
+                if (m) |a| _ = mlx.mlx_array_free(a);
+            }
+        }
+        if (pass >= 1 and real == @as(usize, c.loop.core_start)) {
+            if (pass == 1) {
+                // save: own the snapshots — `blocks`/`cur` keep flowing and freeing theirs
+                prelude_cur = try ownRef(cur);
+                for (blocks.items) |a| {
+                    const cp = try ownRef(a);
+                    errdefer _ = mlx.mlx_array_free(cp);
+                    try prelude_blocks.append(self.allocator, cp);
+                }
+            } else {
+                // restart (reference :329-333): the previous pass's core blocks — past the
+                // prelude and its core_start snapshot — become the bank, then the stream
+                // returns to the prelude state. Every new snapshot is owned before the
+                // source wrappers are freed; the prelude's wrappers stay with the prelude.
+                for (bank.items) |a| _ = mlx.mlx_array_free(a);
+                bank.clearRetainingCapacity();
+                if (bank_last.ctx != null) _ = mlx.mlx_array_free(bank_last);
+                bank_last = .{ .ctx = null };
+                for (blocks.items[prelude_blocks.items.len + 1 ..]) |a| {
+                    const cp = try ownRef(a);
+                    errdefer _ = mlx.mlx_array_free(cp);
+                    try bank.append(self.allocator, cp);
+                }
+                bank_last = try ownRef(cur);
+                _ = mlx.mlx_array_free(cur);
+                cur = .{ .ctx = null };
+                for (blocks.items) |a| _ = mlx.mlx_array_free(a);
+                blocks.clearRetainingCapacity();
+                for (prelude_blocks.items) |a| {
+                    const cp = try ownRef(a);
+                    errdefer _ = mlx.mlx_array_free(cp);
+                    try blocks.append(self.allocator, cp);
+                }
+                cur = try ownRef(prelude_cur);
+            }
+        }
+        if (pass >= 2) {
+            // rows: (attn, mlp) from the cross-pass queries, (k, v) from the kv ones
+            // (reference :336-350); message j takes its module's row.
+            const row: usize = 2 * (real - @as(usize, c.loop.core_start));
+            const q_attn = try queryRows(s, state.middle_cycle_cross_pass_queries, row);
+            defer _ = mlx.mlx_array_free(q_attn);
+            const q_kv = try queryRows(s, state.middle_cycle_cross_pass_kv_queries, row);
+            defer _ = mlx.mlx_array_free(q_kv);
+            const m_attn = try mix(self, s, bank.items, bank_last, q_attn, ones_dim, inv_sqrt);
+            defer _ = mlx.mlx_array_free(m_attn);
+            const m_kv = try mix(self, s, bank.items, bank_last, q_kv, ones_dim, inv_sqrt);
+            defer _ = mlx.mlx_array_free(m_kv);
+            messages[0] = try messageRow(s, m_attn, 0); // attn/q
+            messages[1] = try messageRow(s, m_kv, 0); // k
+            messages[2] = try messageRow(s, m_kv, 1); // v
+            messages[3] = try messageRow(s, m_attn, 1); // mlp — step 6 applies it (reference :460-464)
+        }
+
+        // ── attention inputs: the stream three times; loop messages control each one
+        //    before its norm (reference :363-393) ──
+        const has_msg = messages[0] != null;
+        var inputs = [_]mlx.mlx_array{ cur, cur, cur };
+        var inputs_owned = [_]bool{ false, false, false };
+        defer {
+            for (inputs, inputs_owned) |a, o| {
+                if (o) _ = mlx.mlx_array_free(a);
+            }
+        }
+        if (has_msg) {
+            // the messages enter before the input norms, so each input becomes its own stream
+            for (0..3) |j| {
+                const cm = switch (j) {
+                    0 => &l.ctrl.attn,
+                    1 => &l.ctrl.k,
+                    else => &l.ctrl.v,
+                };
+                const ctl = try control(self, s, inputs[j], messages[j].?, cm, ones_join, ones_dim);
+                if (inputs_owned[j]) _ = mlx.mlx_array_free(inputs[j]);
+                inputs[j] = ctl;
+                inputs_owned[j] = true;
+            }
+        }
+
+        // ── input norms (reference :382-393): one shared norm on a local layer without
+        //    messages, three on a local layer with them and always three on a full one —
         //    each taken to a single f32 view for the matmul paths ──
-        const cur_bf = try toBf16(s, cur);
+        const cur_bf = try toBf16(s, inputs[0]);
         defer _ = mlx.mlx_array_free(cur_bf);
         const norm0 = try self.rmsNorm(cur_bf, if (local) l.attn_norm else l.q_input_norm);
         defer _ = mlx.mlx_array_free(norm0);
@@ -198,11 +451,27 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         }
         var normed1_f = normed0_f;
         var normed2_f = normed0_f;
-        if (!local) {
-            const n1 = try self.rmsNorm(cur_bf, l.k_input_norm);
+        if (!local or has_msg) {
+            // three separate norms: the full layer's q/k/v input norms, the local layer's
+            // one attn_norm over each message-controlled input (reference :382-385, :389-392)
+            var cast1: ?mlx.mlx_array = null;
+            var cast2: ?mlx.mlx_array = null;
+            defer {
+                if (cast1) |a| _ = mlx.mlx_array_free(a);
+                if (cast2) |a| _ = mlx.mlx_array_free(a);
+            }
+            const bf1: mlx.mlx_array = if (has_msg) blk: {
+                cast1 = try toBf16(s, inputs[1]);
+                break :blk cast1.?;
+            } else cur_bf;
+            const bf2: mlx.mlx_array = if (has_msg) blk: {
+                cast2 = try toBf16(s, inputs[2]);
+                break :blk cast2.?;
+            } else cur_bf;
+            const n1 = try self.rmsNorm(bf1, if (local) l.attn_norm else l.k_input_norm);
             defer _ = mlx.mlx_array_free(n1);
             owned1 = try toF32(s, n1);
-            const n2 = try self.rmsNorm(cur_bf, l.v_input_norm);
+            const n2 = try self.rmsNorm(bf2, if (local) l.attn_norm else l.v_input_norm);
             defer _ = mlx.mlx_array_free(n2);
             owned2 = try toF32(s, n2);
             normed1_f = owned1.?;

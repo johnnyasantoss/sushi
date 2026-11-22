@@ -1,5 +1,6 @@
-//! What an Inkling-2-Mini model owns beyond the trunk. The bring-up keeps nothing of its own model-lifetime;
-//! per-request short-convolution, loop-controller and attention-residual state arrives with the engine steps.
+//! What an Inkling-2-Mini model owns beyond the trunk: the embedding norm, every per-layer
+//! attention array, the loop's controllers and its two cross-pass query tables. Per-request
+//! short-convolution and attention-residual state arrives with the engine steps.
 //! The forward context carries the layer-capture stream input.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -9,6 +10,24 @@ const inkling2_attention = @import("inkling2_attention.zig");
 const Trunk = trunk.Trunk;
 
 pub const State = struct {
+    /// One message-controller module (reference `loop_down`/`loop_gain`/`loop_forget`): the
+    /// joined-stream down projection and its two output projections, bound as the owned f32
+    /// copies the row-major forward reads (`[in,out]`).
+    pub const CtrlModule = struct {
+        down: mlx.mlx_array = .{ .ctx = null }, // [4608, 64]
+        gain: mlx.mlx_array = .{ .ctx = null }, // [64, 2304]
+        forget: mlx.mlx_array = .{ .ctx = null }, // [64, 2304]
+    };
+
+    /// The loop's four controllers (modules attn/q, k, v, mlp) on a core layer; every other
+    /// layer keeps null handles and the forward reads them only on a pass2+ core visit.
+    pub const Controllers = struct {
+        attn: CtrlModule = .{},
+        k: CtrlModule = .{},
+        v: CtrlModule = .{},
+        mlp: CtrlModule = .{},
+    };
+
     /// One bound attention layer, per REAL layer (24): every array f32, projections transposed to
     /// [in,out] for the row-major forward. The full layers carry `q/k/v_input_norm` and null
     /// `attn_norm`; the local layers invert that.
@@ -34,10 +53,12 @@ pub const State = struct {
         attn_sconv: inkling2_attention.ConvSpec = .{}, // taps [4, 2304]
         mlp_sconv: inkling2_attention.ConvSpec = .{}, // taps [4, 2304], the MoE step's
         mlp_norm: mlx.mlx_array = .{ .ctx = null }, // [2304], the MoE step's
+        /// The loop controllers (step 4): bound on the core's real layers only.
+        ctrl: Controllers = .{},
     };
 
     /// The embedding's RMS norm, ref-copied out of the weight map at load (`inkling2_engine`). Per-request things
-    /// (sconv caches, controllers, `attn_res` queries) arrive as arrays here with their steps.
+    /// (sconv caches, `attn_res` queries) arrive as arrays here with their steps.
     embed_norm: mlx.mlx_array = .{ .ctx = null },
 
     /// The bound layers, per REAL layer index — a visit reads `layers[realLayer(visit)]`. Mutable so
@@ -48,6 +69,11 @@ pub const State = struct {
     /// The fresh per-visit convolution window: 50 visits × (K−1) rows × the four channels
     /// (k, v, attn-post, ffn-post) a request's slots slice when a chunk starts at zero.
     hist_zeros: mlx.mlx_array = .{ .ctx = null },
+    /// The loop's cross-pass message queries (reference `loop_res_query` /
+    /// `loop_kv_res_query`): 2*(core_end − core_start) rows each, row pair
+    /// `2*(ip − core_start)` for core layer `ip` (attn, mlp and k, v).
+    middle_cycle_cross_pass_queries: mlx.mlx_array = .{ .ctx = null }, // (24, 2304) f32
+    middle_cycle_cross_pass_kv_queries: mlx.mlx_array = .{ .ctx = null }, // (24, 2304) f32
 
     /// Frees what the load bound for the arch's own use; the trunk frees what it aliased from the map.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
@@ -73,6 +99,13 @@ pub const State = struct {
             if (l.mlp_sconv.taps.ctx != null) _ = mlx.mlx_array_free(l.mlp_sconv.taps);
             if (l.k_weight_proj) |a| _ = mlx.mlx_array_free(a);
             if (l.v_weight_proj) |a| _ = mlx.mlx_array_free(a);
+            // the loop controllers (core layers only; null handles elsewhere)
+            inline for (.{ "attn", "k", "v", "mlp" }) |mn| {
+                const cm = @field(l.ctrl, mn);
+                if (cm.down.ctx != null) _ = mlx.mlx_array_free(cm.down);
+                if (cm.gain.ctx != null) _ = mlx.mlx_array_free(cm.gain);
+                if (cm.forget.ctx != null) _ = mlx.mlx_array_free(cm.forget);
+            }
             l.* = .{};
         }
         allocator.free(self.layers);
@@ -83,6 +116,10 @@ pub const State = struct {
         self.hist_zeros = .{ .ctx = null };
         if (self.embed_norm.ctx != null) _ = mlx.mlx_array_free(self.embed_norm);
         self.embed_norm = .{ .ctx = null };
+        if (self.middle_cycle_cross_pass_queries.ctx != null) _ = mlx.mlx_array_free(self.middle_cycle_cross_pass_queries);
+        self.middle_cycle_cross_pass_queries = .{ .ctx = null };
+        if (self.middle_cycle_cross_pass_kv_queries.ctx != null) _ = mlx.mlx_array_free(self.middle_cycle_cross_pass_kv_queries);
+        self.middle_cycle_cross_pass_kv_queries = .{ .ctx = null };
     }
 
     /// The bring-up keeps no per-request state; the slots' shared caches serve it.
