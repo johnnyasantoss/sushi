@@ -134,6 +134,16 @@ fn bindInkling2Layers(
         l.mlp_sconv.taps = try boundTaps(weights, try lname(&buf, i, ".mlp_sconv.weight"), s);
         l.mlp_sconv.static_scale = static_denom;
         l.mlp_norm = try boundF32(weights, try lname(&buf, i, ".mlp_norm.weight"), s);
+        // The loop controllers exist only on the core's real layers (pack: 6..17); the
+        // forward reads `ctrl` on a pass2+ core visit.
+        if (i >= @as(usize, c.loop.core_start) and i < @as(usize, c.loop.core_end)) {
+            inline for (.{ "attn", "k", "v", "mlp" }) |mn| {
+                const dst = &@field(l.ctrl, mn);
+                dst.down = try boundT(weights, try lname(&buf, i, ".controllers." ++ mn ++ ".down_weight"), s);
+                dst.gain = try boundT(weights, try lname(&buf, i, ".controllers." ++ mn ++ ".gain_weight"), s);
+                dst.forget = try boundT(weights, try lname(&buf, i, ".controllers." ++ mn ++ ".forget_weight"), s);
+            }
+        }
     }
     // The value norm ships no gamma: an all-ones f32 weight over head_dim.
     var ones = mlx.mlx_array_new();
@@ -179,6 +189,9 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
     shell.lm_head_wt = try trunk.transposeBf16Weight(head, s);
     shell.arch_state.inkling2.embed_norm = try ownRef(embed_norm);
     try bindInkling2Layers(allocator, config, weights, s, &shell.arch_state.inkling2);
+    // The loop's cross-pass message queries (top level in the pack, F32 stored).
+    shell.arch_state.inkling2.middle_cycle_cross_pass_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_queries", s);
+    shell.arch_state.inkling2.middle_cycle_cross_pass_kv_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_kv_queries", s);
     {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -203,6 +216,19 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
                 }
             }
         }
+        // The loop controllers nest under `Layer` (the inline-for above sees only the top
+        // fields) and the cross-pass queries sit at the state's top level: append both
+        // explicitly so the load evaluates them with everything else.
+        for (st.layers) |*l| {
+            inline for (.{ "attn", "k", "v", "mlp" }) |mn| {
+                const cm = @field(l.ctrl, mn);
+                if (cm.down.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, cm.down);
+                if (cm.gain.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, cm.gain);
+                if (cm.forget.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, cm.forget);
+            }
+        }
+        if (st.middle_cycle_cross_pass_queries.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.middle_cycle_cross_pass_queries);
+        if (st.middle_cycle_cross_pass_kv_queries.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.middle_cycle_cross_pass_kv_queries);
         if (st.ones_v.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.ones_v);
         if (st.hist_zeros.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.hist_zeros);
         try mlx.check(mlx.mlx_eval(vec));
