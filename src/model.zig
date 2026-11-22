@@ -279,6 +279,8 @@ pub const ModelConfig = struct {
     /// deepseek_v41's own geometry, parsed once from config.json.
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
+    /// inkling2_loop's own geometry, parsed once from config.json.
+    inkling2: ?arch_config.OwnConfig("inkling2") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,

@@ -498,9 +498,9 @@ const test_domains = [_]TestDomain{
         .cut = true,
         .compile_gib = 8,
         .files = &.{
-            "cooler_contract_test",     "cooler_late_test",     "cooler_load_test",    "cooler_pool_test",
-            "cooler_prefill_bill_test", "cooler_requests_test", "cooler_restore_test", "cooler_held_requests_test",
-            "cooler_held_restore_test", "cooler_load_fault_test",    "cooler_requests_fault_test", "hy4flash/hy4_late_test",
+            "cooler_contract_test",     "cooler_late_test",       "cooler_load_test",           "cooler_pool_test",
+            "cooler_prefill_bill_test", "cooler_requests_test",   "cooler_restore_test",        "cooler_held_requests_test",
+            "cooler_held_restore_test", "cooler_load_fault_test", "cooler_requests_fault_test", "hy4flash/hy4_late_test",
             "cooler_manifest_test",
         },
         .steps = &.{
@@ -525,27 +525,27 @@ const test_domains = [_]TestDomain{
     },
     .{ .name = "deepseek", .folders = &.{"dsv41"}, .compile_gib = 8, .run_gib = 9 },
     .{ .name = "qwen", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6 },
+    .{ .name = "inkling2", .folders = &.{"inkling2"} },
     .{ .name = "glm", .folders = &.{"glm5"}, .compile_gib = 7 },
     .{ .name = "mimo", .folders = &.{"mimo2"} },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{ .name = "hy4", .folders = &.{"hy4flash"}, .compile_gib = 9, .env = hy4_tf32_off },
     .{ .name = "kernels", .folders = &.{"tensor"}, .run_gib = 6, .files = &.{
-        "attn_kernels",       "dflash_conv",    "dflash_qmv",      "expert_bf16_kernels", "fp8_block",    "hc_kernels", "linear",     "metal",
-        "metal_mlx",          "mlx",            "mlx_kernel_keys", "mlx_pages",           "mlx_util",     "moe_gqmv",   "moe_router",
-        "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
+        "attn_kernels",   "dflash_conv", "dflash_qmv",      "expert_bf16_kernels", "fp8_block",  "hc_kernels", "linear",     "metal",
+        "metal_mlx",      "mlx",         "mlx_kernel_keys", "mlx_pages",           "mlx_util",   "moe_gqmv",   "moe_router", "moe_stream_compute",
+        "mtp_dense_rows", "mtp_qmv",     "nax_gate",        "sampler_draw",        "verify_moe", "verify_qmm",
     } },
     .{ .name = "generate", .compile_gib = 8, .files = &.{
-        "arm_trial",     "degenerate",   "dflash",             "forward_diag", "generate",       "hc_prefill",   "kv_cache",
-        "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
-        "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
-        "ssm_cache",     "trunk",             "trunk_helpers_test", "trunk_stq",
+        "arm_trial",    "degenerate",         "dflash",    "forward_diag", "generate",       "hc_prefill",   "kv_cache",
+        "kv_quant",     "mtp",                "mtp_plan",  "mtp_policy",   "mtp_round",      "mtp_tick",     "prefill_plan",
+        "restore_dump", "row_store",          "sampler",   "scheduler",    "slot_admission", "slot_outcome", "ssm_cache",
+        "trunk",        "trunk_helpers_test", "trunk_stq",
     } },
     // `tests` is the MLX root: its own test only names the files the binaries reach.
     .{ .name = "load", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .files = &.{
-        "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram", "exl3_flat_layout_test", "expert_io",     "expert_store", "expert_stream",
-        "hidden_capture", "imatrix",         "kld",                   "layer_weights", "model",        "model_discovery",
-        "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
-        "vision_common",  "repack_stamp_test",
+        "arch_host_stub", "bills_live_test", "cooler_side",    "cooler_warm",   "engram",            "exl3_flat_layout_test", "expert_io",  "expert_store",   "expert_stream",
+        "hidden_capture", "imatrix",         "kld",            "layer_weights", "model",             "model_discovery",       "model_load", "model_registry", "owned_weights",
+        "pack_index",     "tests",           "transient_peak", "vision_common", "repack_stamp_test",
     } },
     .{ .name = "server", .compile_gib = 10, .files = &.{
         "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
@@ -646,7 +646,7 @@ const alone_run_gib: u64 = 2;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/arch", "src/tensor", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
+const test_dirs = [_][]const u8{ "src", "src/arch", "src/tensor", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/inkling2" };
 
 /// A test's model is its file's folder; the src root is shared.
 const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, exl3, enc };

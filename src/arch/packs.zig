@@ -140,6 +140,8 @@ test "every arch declares a product name and at least one pack" {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         const p = registry.Mod(t).packs;
         try std.testing.expect(p.product.len > 0);
+        // inkling2 (Inkling-2-Mini) ships only as the upstream EXL3 checkpoint; sushi converts nothing for it.
+        if (comptime std.mem.eql(u8, @tagName(t), "inkling2")) continue;
         try std.testing.expect(p.aliases.len > 0);
     }
 }
