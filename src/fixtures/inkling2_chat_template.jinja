@@ -113,8 +113,8 @@
             {{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}
             {{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}
             {{- "{" -}}
-            {%- for key, value in args | dictsort(case_sensitive=true) -%}
-                {{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}
+            {%- for key in args.keys() | sort -%}
+                {{- (key | tojson) ~ ":" ~ (args[key] | tojson(separators=(",", ":"))) -}}
                 {%- if not loop.last -%},{%- endif -%}
             {%- endfor -%}
             {{- "}}<|end_message|>" -}}

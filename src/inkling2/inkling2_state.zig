@@ -8,7 +8,18 @@ const arch_state = @import("../arch/arch_state.zig");
 const Trunk = trunk.Trunk;
 
 pub const State = struct {
-    /// The bring-up keeps no arch-owned state; per-request things ride the shared caches.
+    /// The embedding's RMS norm, ref-copied out of the weight map at load (`inkling2_engine`). Per-request things
+    /// (sconv caches, controllers, `attn_res` queries) arrive as arrays here with their steps.
+    embed_norm: mlx.mlx_array = .{ .ctx = null },
+
+    /// Frees what the load bound for the arch's own use; the trunk frees what it aliased from the map.
+    pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        _ = allocator;
+        if (self.embed_norm.ctx != null) _ = mlx.mlx_array_free(self.embed_norm);
+        self.embed_norm = .{ .ctx = null };
+    }
+
+    /// The bring-up keeps no per-request state; the slots' shared caches serve it.
     pub fn sharesReadonly(self: *const State) bool {
         _ = self;
         return true;

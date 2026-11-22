@@ -97,6 +97,10 @@ pub const HF_ORG = download_progress.default_org;
 /// the README and docs/usage.md state; `sushi list` shows them in the arch gate's order.
 pub const aliases = packs.aliases;
 
+/// The pack an offline `sushi list` hints at with `sushi pull`; null when the build publishes none (an arch-sliced
+/// build whose arches convert locally, like qwen35 or inkling2).
+pub const first_alias: ?packs.Alias = if (packs.aliases.len == 0) null else packs.aliases[0];
+
 /// The published packs as the update check sees them.
 pub const known_packs = blk: {
     var k: [aliases.len]pack_update.Known = undefined;
