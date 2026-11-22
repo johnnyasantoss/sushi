@@ -1,6 +1,6 @@
 //! What an Inkling-2-Mini model owns beyond the trunk: the embedding norm, every per-layer
-//! attention array, the loop's controllers and its two cross-pass query tables. Per-request
-//! short-convolution and attention-residual state arrives with the engine steps.
+//! attention array, the loop's controllers, its two cross-pass query tables and the
+//! `attn_res` block queries. Per-request short-convolution state arrives with the engine steps.
 //! The forward context carries the layer-capture stream input.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -26,6 +26,18 @@ pub const State = struct {
         k: CtrlModule = .{},
         v: CtrlModule = .{},
         mlp: CtrlModule = .{},
+    };
+
+    /// The `attn_res` block queries (step 5), stored nested so the load eval vector's
+    /// field inline-for skips them and the explicit append picks them up — the same
+    /// treatment the loop controllers get.
+    pub const BlockQueries = struct {
+        /// `model.llm.attn_res.attn_queries.{layer-1}`: (1, dim) on a local layer,
+        /// (3, dim) on a full one; real layer 0 gets no query (null handle).
+        attn_query: mlx.mlx_array = .{ .ctx = null },
+        /// `model.llm.attn_res.mlp_queries.{layer}`: (1, dim) on every real layer —
+        /// step 6's FFN mix reads it.
+        mlp_query: mlx.mlx_array = .{ .ctx = null },
     };
 
     /// One bound attention layer, per REAL layer (24): every array f32, projections transposed to
@@ -55,10 +67,12 @@ pub const State = struct {
         mlp_norm: mlx.mlx_array = .{ .ctx = null }, // [2304], the MoE step's
         /// The loop controllers (step 4): bound on the core's real layers only.
         ctrl: Controllers = .{},
+        /// The `attn_res` block queries (step 5): `attn_queries.{layer-1}` / `mlp_queries.{layer}`.
+        attn_res: BlockQueries = .{},
     };
 
     /// The embedding's RMS norm, ref-copied out of the weight map at load (`inkling2_engine`). Per-request things
-    /// (sconv caches, `attn_res` queries) arrive as arrays here with their steps.
+    /// (sconv caches) arrive with their steps; the `attn_res` block queries are load-time bindings.
     embed_norm: mlx.mlx_array = .{ .ctx = null },
 
     /// The bound layers, per REAL layer index — a visit reads `layers[realLayer(visit)]`. Mutable so
@@ -74,6 +88,9 @@ pub const State = struct {
     /// `2*(ip − core_start)` for core layer `ip` (attn, mlp and k, v).
     middle_cycle_cross_pass_queries: mlx.mlx_array = .{ .ctx = null }, // (24, 2304) f32
     middle_cycle_cross_pass_kv_queries: mlx.mlx_array = .{ .ctx = null }, // (24, 2304) f32
+    /// The `attn_res` output query (step 5, reference inkling2.cpp:489): the final mix's
+    /// (1, dim) F32 query at `model.llm.attn_res.output_query`.
+    output_query: mlx.mlx_array = .{ .ctx = null },
 
     /// Frees what the load bound for the arch's own use; the trunk frees what it aliased from the map.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
@@ -106,6 +123,9 @@ pub const State = struct {
                 if (cm.gain.ctx != null) _ = mlx.mlx_array_free(cm.gain);
                 if (cm.forget.ctx != null) _ = mlx.mlx_array_free(cm.forget);
             }
+            // the attn_res block queries (step 5; layer 0 has no attn query)
+            if (l.attn_res.attn_query.ctx != null) _ = mlx.mlx_array_free(l.attn_res.attn_query);
+            if (l.attn_res.mlp_query.ctx != null) _ = mlx.mlx_array_free(l.attn_res.mlp_query);
             l.* = .{};
         }
         allocator.free(self.layers);
@@ -120,6 +140,8 @@ pub const State = struct {
         self.middle_cycle_cross_pass_queries = .{ .ctx = null };
         if (self.middle_cycle_cross_pass_kv_queries.ctx != null) _ = mlx.mlx_array_free(self.middle_cycle_cross_pass_kv_queries);
         self.middle_cycle_cross_pass_kv_queries = .{ .ctx = null };
+        if (self.output_query.ctx != null) _ = mlx.mlx_array_free(self.output_query);
+        self.output_query = .{ .ctx = null };
     }
 
     /// The bring-up keeps no per-request state; the slots' shared caches serve it.
