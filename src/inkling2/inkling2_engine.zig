@@ -1,12 +1,14 @@
 //! Inkling-2-Mini's serve path: the trunk shell the server drives, with the bring-up weights bound into it.
 //! The trunk's aliasable fields take the weight map's handles — `model_load` keeps the map alive for the trunk's
 //! lifetime and `deinitTrunk` frees only what a load builds (`lm_head_wt`), never what it binds — and the arch's
-//! own extras (`embed_norm` now, the per-layer arrays with their steps) are ref-copied into `State`.
+//! own extras (the embedding norm and every per-layer attention array, each an owned f32 copy) live in `State`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
+const inkling2_state = @import("inkling2_state.zig");
+const inkling2_attention = @import("inkling2_attention.zig");
 const Trunk = trunk.Trunk;
 const Weights = trunk.Weights;
 
@@ -24,8 +26,138 @@ fn ownRef(a: mlx.mlx_array) !mlx.mlx_array {
     return o;
 }
 
-/// The shell trunk + the bring-up bindings: embedding, its norm, the final norm, the head. The looped layer
-/// stack binds with its steps (attention, the loop, `attn_res`, the experts).
+/// `model.llm.layers.{n}{suffix}` formatted into the caller's scratch buffer.
+fn lname(buf: *[256]u8, n: usize, comptime suffix: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "model.llm.layers.{d}" ++ suffix, .{n});
+}
+
+/// A stored `[out,in]` projection as the owned f32 `[in,out]` copy the row-major forward reads.
+fn boundT(weights: *const Weights, name: []const u8, s: mlx.mlx_stream) !mlx.mlx_array {
+    const w = try bound(weights, name);
+    var f = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, w, .float32, s));
+    var t = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(t);
+    try mlx.check(mlx.mlx_transpose_axes(&t, f, &[_]c_int{ 1, 0 }, 2, s));
+    return t;
+}
+
+/// An as-stored f32 copy: the input norms, the clip scales, `rel_proj` (the matmul's right
+/// operand, already `[in,out]`) and the full layers' conv `static_w` (`[K,C]`, rows = lags).
+fn boundF32(weights: *const Weights, name: []const u8, s: mlx.mlx_stream) !mlx.mlx_array {
+    const w = try bound(weights, name);
+    var f = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, w, .float32, s));
+    return f;
+}
+
+/// A stored `[C,1,K]` short-conv weight as `[K,C]` f32 taps with row l = lag l. The reshape
+/// drops the singleton, the lag axis reverses (stored column j holds lag K−1−j — the conv1d
+/// kernel order), and the transpose lays the lags out as rows.
+fn boundTaps(weights: *const Weights, name: []const u8, s: mlx.mlx_stream) !mlx.mlx_array {
+    const w = try bound(weights, name);
+    const sh = mlx.getShape(w);
+    const ch: c_int = sh[0];
+    const k: usize = @intCast(sh[2]);
+    std.debug.assert(k <= 16);
+    var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, w, &[_]c_int{ ch, @intCast(k) }, 2, s));
+    var lags: [16]i32 = undefined;
+    for (0..k) |i| lags[i] = @intCast(k - 1 - i);
+    const idx = mlx.mlx_array_new_data(&lags, &[_]c_int{@intCast(k)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    var rev = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(rev);
+    try mlx.check(mlx.mlx_take_axis(&rev, flat, idx, 1, s));
+    var t = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(t);
+    try mlx.check(mlx.mlx_transpose_axes(&t, rev, &[_]c_int{ 1, 0 }, 2, s));
+    var f = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, t, .float32, s));
+    return f;
+}
+
+/// Bind every per-layer array `State.Layer` carries for each REAL layer, plus the value-norm
+/// ones and the fresh-request history zeros. The layer slice lands in `state` before the first
+/// bind, so `initInkling2`'s error path `deinit`s whatever bound so far.
+fn bindInkling2Layers(
+    allocator: std.mem.Allocator,
+    config: model.ModelConfig,
+    weights: *const Weights,
+    s: mlx.mlx_stream,
+    state: *inkling2_state.State,
+) !void {
+    const c = config.inkling2 orelse return error.MissingInkling2Config;
+    state.layers = try allocator.alloc(inkling2_state.State.Layer, c.layers);
+    // `alloc` leaves the slots undefined and each layer binds only its own branch's arrays —
+    // default every field to a null handle first so a mid-bind error path (and the eval vector
+    // below, which skips nulls) never sees garbage.
+    for (state.layers) |*l| l.* = .{};
+    // 1/sqrt(K+1): the static-case denominator `convolve` scales by; a dynamic field
+    // derives its own (1/sqrt(2K+1)) from it inside the call.
+    const static_denom: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.sconv_kernel + 1)));
+    var buf: [256]u8 = undefined;
+    for (0..c.layers) |i| {
+        const l = &state.layers[i];
+        const local = c.isLocal(i);
+        l.wq_du = try boundT(weights, try lname(&buf, i, ".attn.wq_du.weight"), s);
+        l.wk_dv = try boundT(weights, try lname(&buf, i, ".attn.wk_dv.weight"), s);
+        l.wv_dv = try boundT(weights, try lname(&buf, i, ".attn.wv_dv.weight"), s);
+        l.wo_ud = try boundT(weights, try lname(&buf, i, ".attn.wo_ud.weight"), s);
+        l.gate_attn = try boundT(weights, try lname(&buf, i, ".attn.gate_attn.weight"), s);
+        l.wr_du = try boundT(weights, try lname(&buf, i, ".attn.wr_du.weight"), s);
+        l.sink_proj = try boundT(weights, try lname(&buf, i, ".attn.attn_sink_proj.weight"), s);
+        l.q_scale = try boundF32(weights, try lname(&buf, i, ".attn.q_l2_clip.scale"), s);
+        l.rel_scale = try boundF32(weights, try lname(&buf, i, ".attn.rel_l2_clip.scale"), s);
+        l.rel_proj = try boundF32(weights, try lname(&buf, i, ".attn.rel_logits_proj.proj"), s);
+        if (local) {
+            l.attn_norm = try boundF32(weights, try lname(&buf, i, ".attn_norm.weight"), s);
+            l.k_conv.taps = try boundTaps(weights, try lname(&buf, i, ".attn.k_sconv.weight"), s);
+            l.v_conv.taps = try boundTaps(weights, try lname(&buf, i, ".attn.v_sconv.weight"), s);
+        } else {
+            l.q_input_norm = try boundF32(weights, try lname(&buf, i, ".q_input_norm.weight"), s);
+            l.k_input_norm = try boundF32(weights, try lname(&buf, i, ".k_input_norm.weight"), s);
+            l.v_input_norm = try boundF32(weights, try lname(&buf, i, ".v_input_norm.weight"), s);
+            l.k_conv.taps = try boundF32(weights, try lname(&buf, i, ".attn.k_sconv.static_w"), s);
+            l.v_conv.taps = try boundF32(weights, try lname(&buf, i, ".attn.v_sconv.static_w"), s);
+            l.k_weight_proj = try boundT(weights, try lname(&buf, i, ".attn.k_sconv.weight_proj"), s);
+            l.v_weight_proj = try boundT(weights, try lname(&buf, i, ".attn.v_sconv.weight_proj"), s);
+        }
+        l.k_conv.static_scale = static_denom;
+        l.v_conv.static_scale = static_denom;
+        l.attn_sconv.taps = try boundTaps(weights, try lname(&buf, i, ".attn_sconv.weight"), s);
+        l.attn_sconv.static_scale = static_denom;
+        l.mlp_sconv.taps = try boundTaps(weights, try lname(&buf, i, ".mlp_sconv.weight"), s);
+        l.mlp_sconv.static_scale = static_denom;
+        l.mlp_norm = try boundF32(weights, try lname(&buf, i, ".mlp_norm.weight"), s);
+    }
+    // The value norm ships no gamma: an all-ones f32 weight over head_dim.
+    var ones = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ones);
+    try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{@intCast(c.head_dim)}, 1, .float32, s));
+    state.ones_v = ones;
+    ones = .{ .ctx = null };
+    // The fresh per-visit window: every loop-expanded visit x (K-1) rows x the four channels
+    // (k, v, attn-post, ffn-post), f32 zeros a new request's slots slice.
+    var zeros = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(zeros);
+    {
+        const kvch: c_int = @intCast(c.kv_heads * c.head_dim);
+        const ch: c_int = 2 * kvch + 2 * @as(c_int, @intCast(c.dim));
+        const hrows: c_int = @intCast(c.sconv_kernel - 1);
+        const visits: c_int = @intCast(config.num_hidden_layers);
+        try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ visits, hrows, ch }, 3, .float32, s));
+    }
+    state.hist_zeros = zeros;
+    zeros = .{ .ctx = null };
+}
+
+/// The shell trunk + the bring-up bindings: embedding, its norm, the final norm, the head, and
+/// every per-layer attention array the forward reads out of `State`.
 pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
     var shell = try trunk.initModuleShell(allocator, config, s);
     errdefer {
@@ -46,17 +178,39 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
     shell.lm_head_w = head;
     shell.lm_head_wt = try trunk.transposeBf16Weight(head, s);
     shell.arch_state.inkling2.embed_norm = try ownRef(embed_norm);
+    try bindInkling2Layers(allocator, config, weights, s, &shell.arch_state.inkling2);
     {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
-        for ([_]mlx.mlx_array{ emb, norm, head, shell.lm_head_wt, shell.arch_state.inkling2.embed_norm }) |a| {
+        const st = &shell.arch_state.inkling2;
+        for ([_]mlx.mlx_array{ emb, norm, head, shell.lm_head_wt, st.embed_norm }) |a| {
             _ = mlx.mlx_vector_array_append_value(vec, a);
         }
+        // Every bound layer array — projections, scales, norms, conv taps, dynamic tap banks —
+        // plus the two per-forward shared blocks, evaluated together with the shell's own.
+        for (st.layers) |*l| {
+            const li = @typeInfo(@TypeOf(l.*)).@"struct";
+            inline for (li.field_names, li.field_types) |name, F| {
+                const val = @field(l.*, name);
+                if (F == mlx.mlx_array) {
+                    if (val.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, val);
+                } else if (F == ?mlx.mlx_array) {
+                    if (val) |a| {
+                        if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
+                    }
+                } else if (F == inkling2_attention.ConvSpec) {
+                    if (val.taps.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, val.taps);
+                }
+            }
+        }
+        if (st.ones_v.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.ones_v);
+        if (st.hist_zeros.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.hist_zeros);
         try mlx.check(mlx.mlx_eval(vec));
     }
-    log.info("[inkling2] trunk bound: embed {d}x{d}, head {d}x{d}\n", .{
+    log.info("[inkling2] trunk bound: embed {d}x{d}, head {d}x{d}, {d} layers\n", .{
         @as(u64, @intCast(mlx.getShape(emb)[0])), @as(u64, @intCast(mlx.getShape(emb)[1])),
         @as(u64, @intCast(mlx.getShape(head)[0])), @as(u64, @intCast(mlx.getShape(head)[1])),
+        shell.arch_state.inkling2.layers.len,
     });
     return shell;
 }

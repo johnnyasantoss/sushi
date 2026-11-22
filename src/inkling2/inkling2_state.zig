@@ -5,16 +5,82 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
+const inkling2_attention = @import("inkling2_attention.zig");
 const Trunk = trunk.Trunk;
 
 pub const State = struct {
+    /// One bound attention layer, per REAL layer (24): every array f32, projections transposed to
+    /// [in,out] for the row-major forward. The full layers carry `q/k/v_input_norm` and null
+    /// `attn_norm`; the local layers invert that.
+    pub const Layer = struct {
+        wq_du: mlx.mlx_array = .{ .ctx = null }, // [2304, 3072]
+        wk_dv: mlx.mlx_array = .{ .ctx = null }, // [2304, 1024]
+        wv_dv: mlx.mlx_array = .{ .ctx = null }, // [2304, 1024]
+        wo_ud: mlx.mlx_array = .{ .ctx = null }, // [3072, 2304]
+        gate_attn: mlx.mlx_array = .{ .ctx = null }, // [2304, 3072]
+        wr_du: mlx.mlx_array = .{ .ctx = null }, // [2304, 384]
+        sink_proj: mlx.mlx_array = .{ .ctx = null }, // [2304, 24]
+        q_scale: mlx.mlx_array = .{ .ctx = null }, // [24, 128]
+        rel_scale: mlx.mlx_array = .{ .ctx = null }, // [24, 16]
+        rel_proj: mlx.mlx_array = .{ .ctx = null }, // [16, 1024], as stored (right operand)
+        attn_norm: mlx.mlx_array = .{ .ctx = null }, // [2304] on a local layer
+        q_input_norm: mlx.mlx_array = .{ .ctx = null }, // [2304] on a full layer
+        k_input_norm: mlx.mlx_array = .{ .ctx = null },
+        v_input_norm: mlx.mlx_array = .{ .ctx = null },
+        k_conv: inkling2_attention.ConvSpec = .{}, // taps [4, 1024]
+        v_conv: inkling2_attention.ConvSpec = .{}, // taps [4, 1024]
+        k_weight_proj: ?mlx.mlx_array = null, // [2304, 32] dynamic taps, full layers only
+        v_weight_proj: ?mlx.mlx_array = null,
+        attn_sconv: inkling2_attention.ConvSpec = .{}, // taps [4, 2304]
+        mlp_sconv: inkling2_attention.ConvSpec = .{}, // taps [4, 2304], the MoE step's
+        mlp_norm: mlx.mlx_array = .{ .ctx = null }, // [2304], the MoE step's
+    };
+
     /// The embedding's RMS norm, ref-copied out of the weight map at load (`inkling2_engine`). Per-request things
     /// (sconv caches, controllers, `attn_res` queries) arrive as arrays here with their steps.
     embed_norm: mlx.mlx_array = .{ .ctx = null },
 
+    /// The bound layers, per REAL layer index — a visit reads `layers[realLayer(visit)]`. Mutable so
+    /// `deinit` can release every array and blank the entry.
+    layers: []Layer = &[_]Layer{},
+    /// The value norm ships no gamma: RMSNorm over head 128 with an all-ones weight.
+    ones_v: mlx.mlx_array = .{ .ctx = null },
+    /// The fresh per-visit convolution window: 50 visits × (K−1) rows × the four channels
+    /// (k, v, attn-post, ffn-post) a request's slots slice when a chunk starts at zero.
+    hist_zeros: mlx.mlx_array = .{ .ctx = null },
+
     /// Frees what the load bound for the arch's own use; the trunk frees what it aliased from the map.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
-        _ = allocator;
+        for (self.layers) |*l| {
+            if (l.wq_du.ctx != null) _ = mlx.mlx_array_free(l.wq_du);
+            if (l.wk_dv.ctx != null) _ = mlx.mlx_array_free(l.wk_dv);
+            if (l.wv_dv.ctx != null) _ = mlx.mlx_array_free(l.wv_dv);
+            if (l.wo_ud.ctx != null) _ = mlx.mlx_array_free(l.wo_ud);
+            if (l.gate_attn.ctx != null) _ = mlx.mlx_array_free(l.gate_attn);
+            if (l.wr_du.ctx != null) _ = mlx.mlx_array_free(l.wr_du);
+            if (l.sink_proj.ctx != null) _ = mlx.mlx_array_free(l.sink_proj);
+            if (l.q_scale.ctx != null) _ = mlx.mlx_array_free(l.q_scale);
+            if (l.rel_scale.ctx != null) _ = mlx.mlx_array_free(l.rel_scale);
+            if (l.rel_proj.ctx != null) _ = mlx.mlx_array_free(l.rel_proj);
+            if (l.attn_norm.ctx != null) _ = mlx.mlx_array_free(l.attn_norm);
+            if (l.q_input_norm.ctx != null) _ = mlx.mlx_array_free(l.q_input_norm);
+            if (l.k_input_norm.ctx != null) _ = mlx.mlx_array_free(l.k_input_norm);
+            if (l.v_input_norm.ctx != null) _ = mlx.mlx_array_free(l.v_input_norm);
+            if (l.mlp_norm.ctx != null) _ = mlx.mlx_array_free(l.mlp_norm);
+            if (l.k_conv.taps.ctx != null) _ = mlx.mlx_array_free(l.k_conv.taps);
+            if (l.v_conv.taps.ctx != null) _ = mlx.mlx_array_free(l.v_conv.taps);
+            if (l.attn_sconv.taps.ctx != null) _ = mlx.mlx_array_free(l.attn_sconv.taps);
+            if (l.mlp_sconv.taps.ctx != null) _ = mlx.mlx_array_free(l.mlp_sconv.taps);
+            if (l.k_weight_proj) |a| _ = mlx.mlx_array_free(a);
+            if (l.v_weight_proj) |a| _ = mlx.mlx_array_free(a);
+            l.* = .{};
+        }
+        allocator.free(self.layers);
+        self.layers = &[_]Layer{};
+        if (self.ones_v.ctx != null) _ = mlx.mlx_array_free(self.ones_v);
+        self.ones_v = .{ .ctx = null };
+        if (self.hist_zeros.ctx != null) _ = mlx.mlx_array_free(self.hist_zeros);
+        self.hist_zeros = .{ .ctx = null };
         if (self.embed_norm.ctx != null) _ = mlx.mlx_array_free(self.embed_norm);
         self.embed_norm = .{ .ctx = null };
     }

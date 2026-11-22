@@ -4,6 +4,7 @@
 /// The test files the MLX root `src/tests.zig` runs for this arch.
 pub const tests = .{
     @import("inkling2_config.zig"),
+    @import("inkling2_attention.zig"),
     @import("inkling2_state.zig"),
     @import("inkling2_forward.zig"),
     @import("inkling2_load.zig"),

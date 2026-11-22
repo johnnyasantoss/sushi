@@ -82,6 +82,9 @@ pub const Facts = struct {
     /// Its requests keep state beside the KV cache that a prefix entry restores whole: the cache is hybrid, and its
     /// checkpoints thin by recency.
     state_beside_kv: bool = false,
+    /// Its cache entries carry a short-convolution window beside the KV: the per-slot SSM entries hold it, so the
+    /// trunk and the scheduler must allocate them even without a linear-attention interval.
+    conv_window: bool = false,
     /// It runs no MTP head: the engine's `[mtp]` line and head default do not apply.
     no_mtp_head: bool = false,
     /// The MTP settings and flags do not reach it.

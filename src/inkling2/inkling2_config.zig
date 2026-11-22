@@ -160,23 +160,26 @@ pub const Config = struct {
         return !self.isLocal(layer);
     }
 
-    /// Loop layers run once per pass: 0..core_start keep their index, the core repeats, and the tail
-    /// shifts up by the extra passes. `step` is an index into the expanded sequence.
+    /// Loop layers run once per pass: 0..core_start keep its index, the core repeats, and the tail
+    /// shifts up by the extra passes. `step` is an index into the expanded sequence. The core is
+    /// half-open [core_start, core_end) exactly as the reference reads it (llama-hparams.h:
+    /// "[loop_core_start, loop_core_end) run loop_n_pass times"; the pack carries controllers for
+    /// core_end - core_start layers and 2*(core_end - core_start) cross-pass query rows).
     pub fn realLayer(self: *const Config, step: usize) usize {
         const s: usize = self.loop.core_start;
         const e: usize = self.loop.core_end;
-        const core_len = e - s + 1;
+        const core_len = e - s;
         if (step < s) return step;
         if (step < s + core_len * self.loop.passes) return s + (step - s) % core_len;
         return step - core_len * (self.loop.passes - 1);
     }
 
     pub fn coreLen(self: *const Config) u32 {
-        return self.loop.core_end - self.loop.core_start + 1;
+        return self.loop.core_end - self.loop.core_start;
     }
 
     pub fn expandedDepth(self: *const Config) u32 {
-        const suffix = self.layers - self.loop.core_end - 1;
+        const suffix = self.layers - self.loop.core_end;
         return self.loop.core_start + self.coreLen() * self.loop.passes + suffix;
     }
 
@@ -233,7 +236,9 @@ fn parseMtp(obj: std.json.ObjectMap, c: *const Config) !?Config.Mtp {
     const depth = c.expandedDepth();
     if (depth > max_expanded) return refuse("{d} expanded depth exceeds the {d} cache rows", .{ depth, max_expanded });
     for (targets, 0..) |v, i| {
-        if (v != .integer or v.integer < 0 or v.integer >= depth) return refuse("target_layer_ids[{d}] is not a loop-expanded layer", .{i});
+        // `depth` visits are indexed 0..depth-1; the pack's last target names the state AFTER the
+        // final visit (one past the end), so `depth` itself is accepted.
+        if (v != .integer or v.integer < 0 or v.integer > depth) return refuse("target_layer_ids[{d}] is not a loop-expanded layer", .{i});
         mtp.targets[i] = @intCast(v.integer);
     }
     mtp.n_targets = @intCast(targets.len);
@@ -359,7 +364,10 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.sliding_window = c.window;
     config.max_position_embeddings = c.max_pos;
     config.has_explicit_layer_types = true;
-    for (0..c.layers) |i| config.layer_is_global[i] = c.isFull(i);
+    // The cache, the ring and every mask index the LOOP-EXPANDED visits: 48 steps over 24 bound layers.
+    const depth = c.expandedDepth();
+    config.num_hidden_layers = depth;
+    for (0..depth) |v| config.layer_is_global[v] = c.isFull(c.realLayer(v));
     config.quant_bits = c.quant_bits;
     // Text-only bring-up: the MTP drafter and the PE tower come online in their own steps.
     config.has_vision = false;
@@ -396,17 +404,19 @@ test "the pack config parses to the geometry the engine will serve" {
     try testing.expectEqual(@as(u32, 18), c.loop.core_end);
     try testing.expectEqual(@as(u32, 3), c.loop.passes);
     try testing.expectEqual(@as(u32, 64), c.loop.gate_rank);
-    try testing.expectEqual(@as(u32, 50), c.expandedDepth());
+    try testing.expectEqual(@as(u32, 48), c.expandedDepth());
     for ([_]usize{ 5, 11, 17, 23 }) |full| try testing.expect(c.isFull(full));
     for ([_]usize{ 0, 1, 4, 6, 22 }) |local| try testing.expect(c.isLocal(local));
-    // Loop expansion: prefix keeps its index, the core repeats, the tail shifts up by the extra passes.
+    // Loop expansion: prefix keeps its index, the core (half-open [6,18)) repeats 3x, the tail
+    // (18..23) shifts up by the two extra passes — 48 visits over 24 physical layers.
     try testing.expectEqual(@as(usize, 5), c.realLayer(5));
     try testing.expectEqual(@as(usize, 6), c.realLayer(6));
-    try testing.expectEqual(@as(usize, 10), c.realLayer(23));
+    try testing.expectEqual(@as(usize, 11), c.realLayer(23));
     try testing.expectEqual(@as(u32, 2), c.passOf(23));
-    try testing.expectEqual(@as(usize, 15), c.realLayer(41));
-    try testing.expectEqual(@as(usize, 22), c.realLayer(48));
-    try testing.expectEqual(@as(usize, 23), c.realLayer(49));
+    try testing.expectEqual(@as(u32, 3), c.passOf(41));
+    try testing.expectEqual(@as(usize, 17), c.realLayer(41));
+    try testing.expectEqual(@as(usize, 18), c.realLayer(42));
+    try testing.expectEqual(@as(usize, 23), c.realLayer(47));
 }
 
 test "the pack config names an MTP drafter and a PE vision tower" {
