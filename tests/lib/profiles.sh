@@ -11,6 +11,7 @@ sushi_model_key() {
         dsv41 | deepseek_v41) echo dsv41 ;;
         hy4 | hy_v4_flash) echo hy4 ;;
         step5 | step5_vl) echo step5 ;;
+        inkling2 | inkling2_loop) echo inkling2 ;;
         *) return 1 ;;
     esac
 }

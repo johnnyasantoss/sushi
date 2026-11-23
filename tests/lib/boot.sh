@@ -21,6 +21,7 @@ sushi_pack() {
                 mimo2) name=MiMo-V2.6-Flash-Sushi-2.3bpw ;;
                 qwen4-bf16) name=Qwen/Qwen3.8-Flash-Next ;;
                 mimo2-src) name=MiMo-V2.6-Flash ;;
+                inkling2) name=grant-ai/Inkling-2-Mini-EXL3-4bpw ;;
                 *) name="$key" ;;
             esac
             var="SUSHI_TEST_PACK_$(echo "$key" | tr 'a-z-' 'A-Z_')"
