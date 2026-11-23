@@ -51,8 +51,11 @@ fn keepsExpertLeaf(leaf: ExpertLeaf) bool {
     return leaf.part != 3;
 }
 
-/// The pack's dense shards, in name order.
-fn denseShards(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !std.ArrayList([]const u8) {
+/// The pack's weight shards, in name order: the EXL3 pack's `dense-*` trunk, the converted
+/// pack's `model-trunk-*` plus its pre-stacked `layer-*` banks, and the encoder's staged
+/// single-layer source (`trunk`/`experts`/`globals.safetensors`). The stacker's inputs
+/// (`exl3-layer-*`) and the unindexed MTP sidecar are opened by name elsewhere.
+fn weightShards(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !std.ArrayList([]const u8) {
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     var shards: std.ArrayList([]const u8) = .empty;
@@ -60,7 +63,14 @@ fn denseShards(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.startsWith(u8, entry.name, "dense-") or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        const named = std.mem.startsWith(u8, entry.name, "dense-") or
+            std.mem.startsWith(u8, entry.name, "model-trunk-") or
+            std.mem.startsWith(u8, entry.name, "layer-") or
+            std.mem.eql(u8, entry.name, "trunk.safetensors") or
+            std.mem.eql(u8, entry.name, "experts.safetensors") or
+            std.mem.eql(u8, entry.name, "globals.safetensors");
+        if (!named) continue;
         try shards.ensureUnusedCapacity(allocator, 1);
         shards.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
     }
@@ -236,7 +246,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
     errdefer loaded.deinit();
     var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
     defer reader.deinit();
-    var shards = try denseShards(io, allocator, model_dir);
+    var shards = try weightShards(io, allocator, model_dir);
     defer weights_where.freeShardNames(allocator, &shards);
 
     var copied: usize = 0;
@@ -325,7 +335,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 /// only, which is why the arch hook outranks it).
 pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
     const parts = Parts{ .vision = load_vision };
-    var shards = try denseShards(io, allocator, model_dir);
+    var shards = try weightShards(io, allocator, model_dir);
     defer weights_where.freeShardNames(allocator, &shards);
     var total: u64 = 0;
     for (shards.items) |name| {
@@ -336,10 +346,37 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
         var header = try expert_io.SafetensorsHeader.read(allocator, fd);
         defer header.deinit();
         if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
+        // A converted pack's affine triples bill as the bf16 matrix their dequantization
+        // materializes: the codes and the scale factors free at bind, so only the
+        // materialized bytes stay resident.
+        var triples = std.StringHashMap(void).init(allocator);
+        defer triples.deinit();
+        {
+            var probe = header.parsed.value.object.iterator();
+            while (probe.next()) |p| {
+                const k = p.key_ptr.*;
+                if (std.mem.endsWith(u8, k, ".scales")) _ = try triples.put(k[0 .. k.len - ".scales".len], {});
+            }
+        }
         var tensors = header.parsed.value.object.iterator();
         while (tensors.next()) |entry| {
-            if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__") or !keeps(entry.key_ptr.*, parts)) continue;
+            const key = entry.key_ptr.*;
+            if (std.mem.eql(u8, key, "__metadata__") or !keeps(key, parts)) continue;
             if (entry.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
+            if (std.mem.endsWith(u8, key, ".scales")) {
+                if (triples.contains(key[0 .. key.len - ".scales".len])) continue;
+            } else if (std.mem.endsWith(u8, key, ".biases")) {
+                if (triples.contains(key[0 .. key.len - ".biases".len])) continue;
+            } else if (std.mem.endsWith(u8, key, ".weight") and triples.contains(key[0 .. key.len - ".weight".len])) {
+                const shape = (entry.value_ptr.object.get("shape") orelse return error.InvalidSafetensorsHeader).array.items;
+                var elems: u64 = 1;
+                for (shape) |d| {
+                    if (d != .integer or d.integer < 0) return error.InvalidSafetensorsHeader;
+                    elems *= @intCast(d.integer);
+                }
+                total += elems * 2;
+                continue;
+            }
             const offs = (entry.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader).array.items;
             const lo = offs[0].integer;
             const hi = offs[1].integer;

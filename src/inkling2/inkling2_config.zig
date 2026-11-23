@@ -147,6 +147,11 @@ pub const Config = struct {
     route_bias: bool,
     quant_bits: u32 = 0,
     quant_format: QuantFormat = .none,
+    /// The convert step's trunk stamp (`quantization {mode:"affine", bits, group_size}`):
+    /// the loader dequantizes the `(weight, scales, biases)` triples with it before any
+    /// bind. 0 = the pack stores plain weights (the EXL3 pack, a BF16 source).
+    trunk_bits: u32 = 0,
+    trunk_group: u32 = 0,
     loop: Loop,
     mtp: ?Mtp = null,
     vision: ?Vision = null,
@@ -203,7 +208,10 @@ fn parseLoop(obj: std.json.ObjectMap, layers: u32) !Config.Loop {
         .passes = try uint(u32, l, "num_passes"),
         .gate_rank = try uint(u32, l, "gate_rank"),
     };
-    if (loop.core_start == 0 or loop.core_end < loop.core_start or loop.core_end >= layers or loop.passes == 0 or loop.gate_rank == 0)
+    // `core_end > layers` only: the encoder's staged single-layer source carries the
+    // degenerate 1..1 core (encoder/layer_stage `patchedSourceConfig`), which parses at
+    // `core_end == layers`; a core past the stack is still refused.
+    if (loop.core_start == 0 or loop.core_end < loop.core_start or loop.core_end > layers or loop.passes == 0 or loop.gate_rank == 0)
         return refuse("loop core {d}..{d} x {d} passes, rank {d} over {d} layers", .{ loop.core_start, loop.core_end, loop.passes, loop.gate_rank, layers });
     return loop;
 }
@@ -337,6 +345,22 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             const format = try str(q, "format");
             if (!std.mem.eql(u8, format, "inkling2-mini-exl3-v1")) return refuse("exl3 format {s}", .{format});
             c.quant_format = .inkling2_mini_exl3_v1;
+        }
+    }
+    // The convert step's trunk stamp: `quantization {mode:"affine", bits, group_size}`
+    // over the `(weight, scales, biases)` triples the trunk shards carry; the loader
+    // dequantizes them with it. Absent (the EXL3 pack, a BF16 source) the defaults stay 0.
+    if (root.get("quantization")) |aq| {
+        if (aq == .object) {
+            const mode = aq.object.get("mode");
+            if (mode) |m| if (m == .string and std.mem.eql(u8, m.string, "affine")) {
+                const bits = aq.object.get("bits") orelse return refuse("affine quantization without bits", .{});
+                const group = aq.object.get("group_size") orelse return refuse("affine quantization without group_size", .{});
+                if (bits != .integer or bits.integer <= 0 or bits.integer > 8) return refuse("trunk affine bits", .{});
+                if (group != .integer or group.integer <= 0) return refuse("trunk affine group_size", .{});
+                c.trunk_bits = @intCast(bits.integer);
+                c.trunk_group = @intCast(group.integer);
+            };
         }
     }
     c.mtp = try parseMtp(root, &c);

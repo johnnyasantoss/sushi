@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
+const kv_quant = @import("../kv_quant.zig");
 const layer_weights = @import("../layer_weights.zig");
 const arch_moe = @import("../arch/moe.zig");
 const inkling2_state = @import("inkling2_state.zig");
@@ -271,6 +272,46 @@ fn bindInkling2Moe(
     state.moe_owned = try owned.toOwnedSlice(allocator);
 }
 
+/// The convert step's trunk quantization: `(weight, scales, biases)` triples in the map
+/// dequantized to the stored matrix before any bind reads it — the codes and the scale
+/// factors free, so the bound map holds what a BF16 pack would carry. Presence-gated on
+/// the `.scales` sibling: an EXL3 pack or a staged BF16 source has none and passes through.
+fn materializeAffine(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *Weights, s: mlx.mlx_stream) !void {
+    const c = config.inkling2 orelse return;
+    if (c.trunk_bits == 0) return;
+    var bases: std.ArrayList([]const u8) = .empty;
+    defer bases.deinit(allocator);
+    {
+        var it = weights.map.iterator();
+        while (it.next()) |e| {
+            const k = e.key_ptr.*;
+            if (std.mem.endsWith(u8, k, ".scales")) try bases.append(allocator, k[0 .. k.len - ".scales".len]);
+        }
+    }
+    for (bases.items) |base| {
+        var wb: [320]u8 = undefined;
+        const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{base});
+        var sb: [320]u8 = undefined;
+        const sname = try std.fmt.bufPrint(&sb, "{s}.scales", .{base});
+        var bb: [320]u8 = undefined;
+        const bname = try std.fmt.bufPrint(&bb, "{s}.biases", .{base});
+        const q = weights.map.get(wname) orelse continue;
+        const scales = weights.map.get(sname) orelse continue;
+        const biases = weights.map.get(bname) orelse continue;
+        const matrix = try kv_quant.dequantizeAffine(s, q, scales, biases, c.trunk_group, @intCast(c.trunk_bits));
+        errdefer _ = mlx.mlx_array_free(matrix);
+        for ([_][]const u8{ sname, bname, wname }) |n| {
+            if (weights.map.fetchRemove(n)) |kv| {
+                _ = mlx.mlx_array_free(kv.value);
+                allocator.free(kv.key);
+            }
+        }
+        const owned = try allocator.dupe(u8, wname);
+        errdefer allocator.free(owned);
+        try weights.map.put(owned, matrix);
+    }
+}
+
 /// The shell trunk + the bring-up bindings: embedding, its norm, the final norm, the head, and
 /// every per-layer attention array the forward reads out of `State`.
 pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
@@ -279,6 +320,7 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
         shell.arch_state.inkling2.deinit(allocator);
         shell.deinitTrunk();
     }
+    try materializeAffine(allocator, config, weights, s);
     const emb = try bound(weights, "model.llm.embed.weight");
     const embed_norm = try bound(weights, "model.llm.embed_norm.weight");
     const norm = try bound(weights, "model.llm.norm.weight");
