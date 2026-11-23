@@ -78,6 +78,16 @@ pub const State = struct {
     /// The bound layers, per REAL layer index — a visit reads `layers[realLayer(visit)]`. Mutable so
     /// `deinit` can release every array and blank the entry.
     layers: []Layer = &[_]Layer{},
+    /// The routed experts (step 6A), one `MoeMlpWeights` bank per REAL layer: the pack's dense
+    /// router and its F32 selection bias plus the stacked EXL3 `switch_mlp` banks, assembled as
+    /// the trunk's generic MoE branch assembles them (`inkling2_engine`). The `switch_*` arrays
+    /// alias the weight map, which `model_load` keeps alive for the trunk's lifetime; only the
+    /// transposed/widened router copies are State's own, listed in `moe_owned`. `shell.moe_layers`
+    /// stays null — the trunk's eval and deinit never see these.
+    moe: ?[]trunk.MoeMlpWeights = null,
+    /// The lazy router work the MoE bind created (transpose + f32 widen), evaluated with the
+    /// shell's own at load and freed exactly once in `deinit`.
+    moe_owned: ?[]mlx.mlx_array = null,
     /// The value norm ships no gamma: RMSNorm over head 128 with an all-ones weight.
     ones_v: mlx.mlx_array = .{ .ctx = null },
     /// The fresh per-visit convolution window: 50 visits × (K−1) rows × the four channels
@@ -130,6 +140,17 @@ pub const State = struct {
         }
         allocator.free(self.layers);
         self.layers = &[_]Layer{};
+        // The MoE banks hold weight-map aliases only; the one thing State owns is the widened
+        // router copies, freed here exactly once (the map frees its own arrays at teardown).
+        if (self.moe_owned) |arrs| {
+            for (arrs) |a| _ = mlx.mlx_array_free(a);
+            allocator.free(arrs);
+            self.moe_owned = null;
+        }
+        if (self.moe) |banks| {
+            allocator.free(banks);
+            self.moe = null;
+        }
         if (self.ones_v.ctx != null) _ = mlx.mlx_array_free(self.ones_v);
         self.ones_v = .{ .ctx = null };
         if (self.hist_zeros.ctx != null) _ = mlx.mlx_array_free(self.hist_zeros);

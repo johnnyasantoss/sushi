@@ -8,6 +8,7 @@ const model = @import("../model.zig");
 const log = @import("../log.zig");
 const expert_io = @import("../expert_io.zig");
 const weights_where = @import("../weights_where.zig");
+const expert_exl3 = @import("sushi_exl3").format;
 const ModelConfig = model.ModelConfig;
 
 pub const Parts = struct { vision: bool };
@@ -18,6 +19,33 @@ pub fn keeps(key: []const u8, parts: Parts) bool {
     if (std.mem.startsWith(u8, key, "model.llm.")) return std.mem.indexOf(u8, key, ".mlp.experts.") == null;
     if (parts.vision and std.mem.startsWith(u8, key, "model.visual.")) return true;
     return false;
+}
+
+/// One routed-expert leaf of an `exl3-layer-*` shard: the expert index, the projection
+/// (0 gate, 1 up, 2 down) and the part (0 trellis, 1 suh, 2 svh, 3 mcg — the pack's redundant
+/// hash multiplier). `rest` is the key after `model.llm.layers.{n}.mlp.experts.`; any other
+/// leaf is null and both the stacker and the bill refuse it.
+const ExpertLeaf = struct { expert: u32, projection: u32, part: u32 };
+
+fn expertLeaf(rest: []const u8) ?ExpertLeaf {
+    const dot1 = std.mem.indexOf(u8, rest, ".") orelse return null;
+    const expert = std.fmt.parseInt(u32, rest[0..dot1], 10) catch return null;
+    const after = rest[dot1 + 1 ..];
+    const dot2 = std.mem.indexOf(u8, after, ".") orelse return null;
+    const part_name = after[dot2 + 1 ..];
+    if (std.mem.indexOf(u8, part_name, ".") != null) return null;
+    const proj_name = after[0..dot2];
+    const projection: u32 = if (std.mem.eql(u8, proj_name, "gate_proj")) 0 else if (std.mem.eql(u8, proj_name, "up_proj")) 1 else if (std.mem.eql(u8, proj_name, "down_proj")) 2 else return null;
+    const part: u32 = if (std.mem.eql(u8, part_name, "trellis")) 0 else if (std.mem.eql(u8, part_name, "suh")) 1 else if (std.mem.eql(u8, part_name, "svh")) 2 else if (std.mem.eql(u8, part_name, "mcg")) 3 else return null;
+    return .{ .expert = expert, .projection = projection, .part = part };
+}
+
+/// The expert leaves the load KEEPS resident — stacked into `switch_mlp` and billed: every leaf
+/// but the redundant `mcg` multiplier, which the stacker asserts against the fixed `MCG_MULT`
+/// and drops. `stackLayerExperts` and `residentLoadBytes` gate every byte on this one predicate
+/// over the one `expertLeaf` parse, so the map and the bill cannot drift apart.
+fn keepsExpertLeaf(leaf: ExpertLeaf) bool {
+    return leaf.part != 3;
 }
 
 /// The pack's dense shards, in name order.
@@ -42,9 +70,164 @@ fn denseShards(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !
     return shards;
 }
 
-/// The resident trunk, and the vision tower when asked for; the routed experts and the MTP head stay unread.
+/// One `exl3-layer-{nn}` shard stacked into its layer's nine `switch_mlp` banks: each expert's
+/// bytes land directly in its slice of a preallocated stack (no per-expert temporaries over the
+/// 11.7 GB, no 128-array concat), the trellis is presented as u16 (I16 bytes are bit-identical
+/// two's complement — no numeric pass over the data) and the scales as f16. The redundant
+/// per-module `mcg` multiplier is asserted against the repo's fixed `MCG_MULT` while walking and
+/// dropped. The wrapped stacks go in under
+/// `model.llm.layers.{n}.mlp.switch_mlp.{gate,up,down}_proj.{trellis,suh,svh}` — the exact
+/// grammar `exl3/layout.zig`'s `Layout.add` parses (rank-4 `[E, IT, OT, n]` u16, rank-2
+/// `[E, in]`/`[E, out]` f16, all nine parts → mask 511), which is also what `loadSwitchMlpBank`
+/// iterates back out at bind time.
+fn stackLayerExperts(
+    allocator: std.mem.Allocator,
+    reader: *expert_io.ParallelReader,
+    loaded: *model.Weights,
+    config: *const ModelConfig,
+    model_dir: []const u8,
+    layer: u32,
+) !void {
+    const experts: u64 = config.num_experts;
+    const n: u64 = config.expert_quant_rate.n;
+    const proj_in = [_]u64{ config.hidden_size, config.hidden_size, config.moe_intermediate_size };
+    const proj_out = [_]u64{ config.moe_intermediate_size, config.moe_intermediate_size, config.hidden_size };
+
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/exl3-layer-{d:0>2}.safetensors", .{ model_dir, layer }, 0);
+    defer allocator.free(path);
+    const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+    defer _ = std.c.close(fd);
+    var header = try expert_io.SafetensorsHeader.read(allocator, fd);
+    defer header.deinit();
+
+    // The nine preallocated stacks — one anonymous region each, which the wrap adopts as the
+    // array's own buffer (and evaluates) — start empty so the error paths can release them.
+    var regions: [3][3]?*model.MappedRegion = undefined;
+    var stacks: [3][3]mlx.mlx_array = undefined;
+    for (0..3) |p| {
+        for (0..3) |q| {
+            regions[p][q] = null;
+            stacks[p][q] = .{ .ctx = null };
+        }
+    }
+    errdefer {
+        for (0..3) |p| {
+            for (0..3) |q| {
+                if (regions[p][q]) |region| model.destroyRegion(region);
+                if (stacks[p][q].ctx != null) _ = mlx.mlx_array_free(stacks[p][q]);
+            }
+        }
+    }
+    var shapes: [3][3][4]c_int = undefined;
+    var filled: [3][3]u64 = undefined;
+    for (0..3) |p| {
+        for (0..3) |q| filled[p][q] = 0;
+    }
+    for (0..3) |p| {
+        const in = proj_in[p];
+        const out = proj_out[p];
+        const it = in / 16;
+        const ot = out / 16;
+        regions[p][0] = try model.ownedRegion(experts * it * ot * n * 2);
+        regions[p][1] = try model.ownedRegion(experts * in * 2);
+        regions[p][2] = try model.ownedRegion(experts * out * 2);
+        shapes[p][0] = .{ @intCast(experts), @intCast(it), @intCast(ot), @intCast(n) };
+        shapes[p][1] = .{ @intCast(experts), @intCast(in), 0, 0 };
+        shapes[p][2] = .{ @intCast(experts), @intCast(out), 0, 0 };
+    }
+
+    var start_buf: [96]u8 = undefined;
+    const start = try std.fmt.bufPrint(&start_buf, "model.llm.layers.{d}.mlp.experts.", .{layer});
+    if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
+    var tensors = header.parsed.value.object.iterator();
+    while (tensors.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "__metadata__")) continue;
+        if (!std.mem.startsWith(u8, key, start)) return error.UnexpectedExpertKey;
+        const leaf = expertLeaf(key[start.len..]) orelse return error.UnexpectedExpertKey;
+        if (leaf.expert >= experts) return error.ExpertOutOfRange;
+        const meta = entry.value_ptr.*;
+        if (meta != .object) return error.InvalidSafetensorsHeader;
+        const offs_v = meta.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
+        if (offs_v != .array or offs_v.array.items.len != 2) return error.InvalidSafetensorsHeader;
+        const lo_v = offs_v.array.items[0];
+        const hi_v = offs_v.array.items[1];
+        if (lo_v != .integer or hi_v != .integer or lo_v.integer < 0 or hi_v.integer < lo_v.integer) return error.InvalidSafetensorsHeader;
+        const file_off = header.data_start + @as(u64, @intCast(lo_v.integer));
+        const bytes: u64 = @intCast(hi_v.integer - lo_v.integer);
+
+        if (!keepsExpertLeaf(leaf)) {
+            // The only dropped leaf is `mcg`: assert every scalar against the fixed multiplier —
+            // loud and cheap — and leave it out of the map and the bill alike.
+            std.debug.assert(leaf.part == 3);
+            if (bytes != 4) return error.InvalidSafetensorsHeader;
+            var mcg_buf: [4]u8 = undefined;
+            try reader.fill(fd, &mcg_buf, file_off);
+            const mult = std.mem.readInt(u32, &mcg_buf, .little);
+            if (mult != expert_exl3.MCG_MULT) {
+                log.err("[inkling2] layer {d} expert {d}: mcg {x} != fixed MCG_MULT {x}\n", .{ layer, leaf.expert, mult, expert_exl3.MCG_MULT });
+                return error.Inkling2McgMismatch;
+            }
+            continue;
+        }
+
+        const in = proj_in[leaf.projection];
+        const out = proj_out[leaf.projection];
+        const dtype_v = meta.object.get("dtype") orelse return error.InvalidSafetensorsHeader;
+        const expect_dtype: []const u8 = if (leaf.part == 0) "I16" else "F16";
+        if (dtype_v != .string or !std.mem.eql(u8, dtype_v.string, expect_dtype)) return error.InvalidSafetensorsHeader;
+        const shape_v = meta.object.get("shape") orelse return error.InvalidSafetensorsHeader;
+        if (shape_v != .array) return error.InvalidSafetensorsHeader;
+        const expect_dims: usize = if (leaf.part == 0) 3 else 1;
+        if (shape_v.array.items.len != expect_dims) return error.InvalidSafetensorsHeader;
+        const expect_bytes: u64 = switch (leaf.part) {
+            0 => (in / 16) * (out / 16) * n * 2,
+            1 => in * 2,
+            else => out * 2,
+        };
+        if (bytes != expect_bytes) return error.InvalidSafetensorsHeader;
+        const grid = [_]u64{ in / 16, out / 16, n };
+        for (0..expect_dims) |d| {
+            const want: u64 = if (leaf.part == 0) grid[d] else if (leaf.part == 1) in else out;
+            const dim = shape_v.array.items[d];
+            if (dim != .integer or dim.integer < 0 or @as(u64, @intCast(dim.integer)) != want) return error.InvalidSafetensorsHeader;
+        }
+
+        // The expert's bytes land straight in its slice of the stack.
+        const region = regions[leaf.projection][leaf.part].?;
+        const dst_off: usize = @intCast(leaf.expert * expect_bytes);
+        try reader.fill(fd, region.ptr[dst_off..][0..@intCast(expect_bytes)], file_off);
+        filled[leaf.projection][leaf.part] += 1;
+    }
+    for (0..3) |p| for (0..3) |part| {
+        if (filled[p][part] != experts) {
+            log.err("[inkling2] layer {d}: {d} of {d} expert leaves for bank part {d}.{d}\n", .{ layer, filled[p][part], experts, p, part });
+            return error.MissingWeight;
+        }
+    };
+
+    const proj_names = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
+    const part_names = [_][]const u8{ "trellis", "suh", "svh" };
+    var key_buf: [160]u8 = undefined;
+    for (0..3) |p| for (0..3) |part| {
+        const rank: usize = if (part == 0) 4 else 2;
+        const arr = try model.wrapOwned(&regions[p][part], shapes[p][part][0..rank], if (part == 0) .uint16 else .float16);
+        stacks[p][part] = arr;
+        const key = try std.fmt.bufPrint(&key_buf, "model.llm.layers.{d}.mlp.switch_mlp.{s}.{s}", .{ layer, proj_names[p], part_names[part] });
+        const owned_key = try allocator.dupe(u8, key);
+        var key_owned = true;
+        defer if (key_owned) allocator.free(owned_key);
+        const gop = try loaded.map.getOrPut(owned_key);
+        if (gop.found_existing) return error.DuplicateTensor;
+        gop.value_ptr.* = arr;
+        key_owned = false;
+        stacks[p][part] = .{ .ctx = null };
+    };
+}
+
+/// The resident trunk, the routed experts' stacked `switch_mlp` banks, and the vision tower when
+/// asked for; the MTP head stays unread.
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
-    _ = config;
     const parts = Parts{ .vision = load_vision };
     var loaded = model.Weights.init(allocator);
     errdefer loaded.deinit();
@@ -88,14 +271,23 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
             key_owned = false;
         }
     }
+    // The routed experts (step 6): each `exl3-layer-*` shard stacks into its layer's
+    // `switch_mlp` banks. Only the inkling2 EXL3 pack carries them — a BF16 source of the
+    // later convert step stores its experts under other names and gates this the same way.
+    if (config.inkling2) |c| if (c.quant_format == .inkling2_mini_exl3_v1) {
+        for (0..c.layers) |l| try stackLayerExperts(allocator, &reader, &loaded, config, model_dir, @intCast(l));
+        log.info("[inkling2] stacked {d} expert layers into switch_mlp banks\n", .{c.layers});
+    };
     log.info("[inkling2] loaded {d} resident tensors from {d} shards ({d} copied, {d} MB mapped)\n", .{ loaded.count(), shards.items.len, copied, mapped_bytes >> 20 });
     return loaded;
 }
 
-/// Bytes the resident load holds: the kept tensors as stored. The indexed scan would bill the expert shards this
-/// load never reads.
+/// Bytes the resident load holds: the kept tensors as stored — the dense trunk's shards plus the
+/// stacked expert banks' `exl3-layer-*` shards, gated on the same `keepsExpertLeaf` predicate the
+/// stacker inserts under (the indexed scan would bill a different set: it walks `model*.safetensors`
+/// only, which is why the arch hook outranks it).
 pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    _ = .{ config, mtp_on }; // The MTP sidecar is unindexed; its step adds its own bytes.
+    _ = mtp_on; // The MTP sidecar is unindexed; its step adds its own bytes.
     const parts = Parts{ .vision = load_vision };
     var shards = try denseShards(io, allocator, model_dir);
     defer weights_where.freeShardNames(allocator, &shards);
@@ -119,6 +311,36 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
             total += @intCast(hi - lo);
         }
     }
+    // The stacked expert banks (step 6): the SAME leaves the stacker keeps — `exl3-layer-*`
+    // headers, everything but the asserted-and-dropped `mcg` — so the cold-load bill and the
+    // preflight see the ~11.7 GB in lockstep with what the load maps. The gate is the stacker's
+    // own (`quant_format`): a BF16 source carries no such shards and bills none.
+    if (config.inkling2) |c| if (c.quant_format == .inkling2_mini_exl3_v1) {
+        var start_buf: [96]u8 = undefined;
+        for (0..c.layers) |l| {
+            const start = try std.fmt.bufPrint(&start_buf, "model.llm.layers.{d}.mlp.experts.", .{l});
+            const path = try std.fmt.allocPrintSentinel(allocator, "{s}/exl3-layer-{d:0>2}.safetensors", .{ model_dir, l }, 0);
+            defer allocator.free(path);
+            const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+            defer _ = std.c.close(fd);
+            var header = try expert_io.SafetensorsHeader.read(allocator, fd);
+            defer header.deinit();
+            var tensors = header.parsed.value.object.iterator();
+            while (tensors.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (std.mem.eql(u8, key, "__metadata__")) continue;
+                if (!std.mem.startsWith(u8, key, start)) return error.UnexpectedExpertKey;
+                const leaf = expertLeaf(key[start.len..]) orelse return error.UnexpectedExpertKey;
+                if (!keepsExpertLeaf(leaf)) continue; // mcg: asserted at load, never resident
+                const offs = (entry.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader).array.items;
+                if (offs.len != 2 or offs[0] != .integer or offs[1] != .integer) return error.InvalidSafetensorsHeader;
+                const lo = offs[0].integer;
+                const hi = offs[1].integer;
+                if (hi < lo) return error.InvalidSafetensorsHeader;
+                total += @intCast(hi - lo);
+            }
+        }
+    };
     return total;
 }
 

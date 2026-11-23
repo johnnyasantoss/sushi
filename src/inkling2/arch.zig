@@ -7,6 +7,7 @@ const trunk = @import("../trunk.zig");
 const registry = @import("../arch/registry.zig");
 const arch_config = @import("../arch/config.zig");
 const admission = @import("../arch/admission.zig");
+const moe_router = @import("../moe_router.zig");
 const inkling2_forward = @import("inkling2_forward.zig");
 const inkling2_state = @import("inkling2_state.zig");
 const inkling2_config = @import("inkling2_config.zig");
@@ -52,9 +53,33 @@ pub const config_facts: arch_config.Facts = .{
     .dflash_by_flag = false,
     .chip_capped_drafter_block = false,
     .sushi_quant_memory_bill = true,
+    // The routed layers route by sigmoid with a selection-only gate bias (no shared expert, banks
+    // biasless), and their scores stay f32 into the expert sum — the MiMo pattern, which the
+    // `.sigmoid_bias` router hook below serves.
+    .moe_scores_f32 = true,
+    .bias_routed_moe = true,
 };
-pub const pack_layout: arch_config.PackLayout = .{ .head = .none };
+pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model.llm", .head = .none };
 pub const parseConfig = inkling2_config.parseFamily;
+
+/// Inkling routes in f32 like MiMo: sigmoid scores, the gate bias on selection only, weights
+/// renormalized over the picked experts and scaled by `route_scale`.
+pub const moe = struct {
+    /// The fused `.sigmoid_bias` top-k when the geometry fits, the composed chain (now shared in
+    /// `moe_router`) when it does not — `arch/moe.zig` asks this because `expert_bias` is bound.
+    pub fn biasRouting(t: *const Trunk, logits: mlx.mlx_array, bias: mlx.mlx_array) !Trunk.MoeRouting {
+        const k: c_int = @intCast(t.config.num_experts_per_tok);
+        if (try moe_router.moeRouterTopK(t.s, logits, bias, k, .sigmoid_bias, t.config.moe_route_norm, t.config.router_scaling_factor, .float32, 0, 0)) |fused| return fused;
+        return moe_router.sigmoidBiasRoutingChain(logits, bias, k, t.config.moe_route_norm, t.config.router_scaling_factor, .float32, t.s);
+    }
+
+    /// The loader widens the dense router to f32 once (the engine's MoE bind mirrors the trunk's
+    /// load-time widen): routing is f32 end to end, not per forward.
+    pub fn widensRouter(config: *const Config) bool {
+        _ = config;
+        return true;
+    }
+};
 
 /// The pack ships a temperature only in `generation_config.json`; no documented truncation knobs to fill.
 pub fn samplingDefaults(config: *Config) void {

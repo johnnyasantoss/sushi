@@ -52,7 +52,7 @@ pub fn dropHostArrays(side: u1) void {
 /// returned in x's shape and dtype. Up to `kernels.DECODE_ROWS_MAX` rows (or any
 /// verify rows) take the decode chain, wider the prefill GEMM.
 pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) !mlx.mlx_array {
-    return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null);
+    return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null, null);
 }
 
 /// Add an already gated shared expert, preserving the routed output's rounding.
@@ -60,7 +60,7 @@ pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.
     const xsh = mlx.getShape(x);
     if (xsh[0] * xsh[1] == 1 and mlx.mlx_array_dtype(shared) == mlx.mlx_array_dtype(x) and
         mlx.mlx_array_size(shared) == mlx.mlx_array_size(x) and mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
-        return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), shared, null);
+        return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), shared, null, null);
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
     var out = mlx.mlx_array_new();
@@ -76,7 +76,7 @@ pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds:
     if (xsh[0] * xsh[1] == 1 and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(down) == .bfloat16 and
         mlx.mlx_array_dtype(gate) == .bfloat16 and mlx.mlx_array_size(down) == mlx.mlx_array_size(x) and mlx.mlx_array_size(gate) == 1 and
         mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
-        return moeOutput(s, x, bank, inds, scores, dec, verify_rows, .bfloat16, down, gate);
+        return moeOutput(s, x, bank, inds, scores, dec, verify_rows, .bfloat16, down, gate, null);
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
     if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gated_add, s, &.{ routed, gate, down })) |out| return out;
@@ -92,8 +92,18 @@ pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds:
     return out;
 }
 
-fn moeOutput(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
-    return moeOutputClamped(s, x, bank, inds, scores, dec, verify_rows, out_dtype, shared, shared_gate, 0);
+fn moeOutput(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array, situ: ?kernels.Situ) !mlx.mlx_array {
+    return moeOutputClamped(s, x, bank, inds, scores, dec, verify_rows, out_dtype, shared, shared_gate, 0, situ);
+}
+
+/// Inkling's SITU experts: between the gate/up decode and the down projection, inside the expert
+/// run, the gate soft-caps at `beta` (g' = beta*tanh(g/beta)*sigmoid(g)) and the up branch at
+/// `lin` (u' = lin*tanh(u/lin)); their product is what the down projection reads. Every other
+/// stage — trellis decode, suh/svh scales, down, score multiply, the rows==1 fused decode and
+/// the prefill chain — is `moe`'s, with only the mid source rewritten per caps pair.
+pub fn moeSitu(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, beta: f32, lin: f32) !mlx.mlx_array {
+    if (!(beta > 0 and std.math.isFinite(beta)) or !(lin > 0 and std.math.isFinite(lin))) return error.InvalidExl3SituCaps;
+    return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null, .{ .beta = beta, .lin = lin });
 }
 
 /// GLM's gate is upper-clamped and its up branch is symmetrically clamped,
@@ -123,7 +133,7 @@ pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, ind
     try validateClampedProjection(bank.gate, gs[0], sh[2], width);
     try validateClampedProjection(bank.up, gs[0], sh[2], width);
     try validateClampedProjection(bank.down, gs[0], width, sh[2]);
-    return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, limit);
+    return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, limit, null);
 }
 
 pub fn validateClampedProjection(p: Proj, experts: c_int, input: c_int, output: c_int) !void {
@@ -136,7 +146,7 @@ pub fn validateClampedProjection(p: Proj, experts: c_int, input: c_int, output: 
     if (mlx.mlx_array_dtype(p.trellis) != .uint16 or mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16) return error.BadExl3Dtype;
 }
 
-fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
+fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array, limit: c_int, situ: ?kernels.Situ) !mlx.mlx_array {
     try dec.requireTable();
     // Which kernel a dispatch picks is read off ONE process-global codebook,
     // and several EXL3 packs can be resident at once: set it per call.
@@ -171,11 +181,11 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
         try kernels.moeSwigluClampedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, limit, xd, shared)
     else if (rows <= kernels.DECODE_ROWS_MAX or verify_rows)
         if (mlx.getShape(g.trellis)[3] == mlx.getShape(u.trellis)[3])
-            try kernels.moeSwigluFusedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, xd, shared, shared_gate)
+            try kernels.moeSwigluFusedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, xd, shared, shared_gate, situ)
         else
-            try moeMixedDecode(s, x2, bank, slots_u, sc, K, xd)
+            try moeMixedDecode(s, x2, bank, slots_u, sc, K, xd, situ)
     else
-        try kernels.moePrefill(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, null);
+        try kernels.moePrefill(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, null, situ);
     defer _ = mlx.mlx_array_free(y);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -734,7 +744,7 @@ pub fn moeGroups(s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const Bank, inds:
         var weight = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(weight);
         try mlx.check(mlx.mlx_where(&weight, mask, scores, zero, s));
-        const partial = try moeOutput(s, x, bank, local, weight, dec, verify_rows, .float32, null, null);
+        const partial = try moeOutput(s, x, bank, local, weight, dec, verify_rows, .float32, null, null, null);
         defer _ = mlx.mlx_array_free(partial);
         var wide = mlx.mlx_array_new();
         defer if (wide.ctx != null) {
@@ -759,7 +769,7 @@ pub fn moeGroups(s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const Bank, inds:
     return out;
 }
 
-fn moeMixedDecode(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, dtype: mlx.mlx_dtype) !mlx.mlx_array {
+fn moeMixedDecode(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, dtype: mlx.mlx_dtype, situ: ?kernels.Situ) !mlx.mlx_array {
     const hidden = mlx.getShape(x)[1];
     const rows = mlx.getShape(x)[0];
     const inter = mlx.getShape(bank.gate.trellis)[2] * 16;
@@ -773,7 +783,7 @@ fn moeMixedDecode(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, slots: mlx.ml
     const up = try kernels.pairGemv(s, x, u.suh, u.suh, u.trellis, u.trellis, slots, hidden, inter, nslots, topk, 0);
     defer _ = mlx.mlx_array_free(up[0]);
     defer _ = mlx.mlx_array_free(up[1]);
-    const inner = try kernels.downGemvFusedMid(s, gate[0], up[0], d.trellis, g.svh, u.svh, d.suh, slots, inter, hidden, nslots);
+    const inner = try kernels.downGemvFusedMid(s, gate[0], up[0], d.trellis, g.svh, u.svh, d.suh, slots, inter, hidden, nslots, situ);
     defer _ = mlx.mlx_array_free(inner);
     return kernels.downFinishReduce(s, inner, d.svh, slots, scores, hidden, rows, topk, dtype);
 }

@@ -348,7 +348,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
 pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     const c = try parse(cfg_obj, root);
     config.model_type = "inkling2_loop";
-    config.weight_prefix = "";
+    config.weight_prefix = "model.llm";
     config.hidden_act = .silu;
     // HF RMSNorm stores plain gamma; revisit only if a source checkpoint proves zero-centered norms.
     config.norm_has_offset = false;
@@ -360,6 +360,19 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.num_experts_per_tok = c.top_k;
     config.moe_intermediate_size = c.expert_inter;
     config.first_k_dense_replace = 0;
+    // Routed experts (step 6): sigmoid scores with the gate bias on SELECTION only, renormalized
+    // over the picked experts and scaled by `route_scale` — the fused `.sigmoid_bias` router's
+    // contract. The banks ride their own `exl3-layer-*` shards this arch stacks into `switch_mlp`
+    // itself, so the layout and codebook are stamped here rather than probed from a directory the
+    // shared reader does not walk. Rate n=64, window w16, no codebook table and pack-major tiles
+    // are already these fields' defaults; `num_experts`/`num_experts_per_tok`/
+    // `moe_intermediate_size`/`first_k_dense_replace` above make `isMoe()` true and carry the
+    // geometry the binder's `GroupLayout` probe reads.
+    config.expert_layout = .exl3_k4;
+    config.expert_quant_codebook = .mcg;
+    config.moe_sigmoid_router = true;
+    config.moe_route_norm = true;
+    config.router_scaling_factor = c.route_scale;
     config.has_sliding_window = true;
     config.sliding_window = c.window;
     config.max_position_embeddings = c.max_pos;

@@ -2659,7 +2659,7 @@ fn servedComposition(s: mlx.mlx_stream, f: *const Fixture, out_dtype: mlx.mlx_dt
         };
         defer _ = mlx.mlx_array_free(pair[0]);
         defer _ = mlx.mlx_array_free(pair[1]);
-        parts[made] = try kernels.downGemvFusedMid(s, pair[0], pair[1], b.down.trellis, b.gate.svh, b.up.svh, b.down.suh, one, inter, hidden, 1);
+        parts[made] = try kernels.downGemvFusedMid(s, pair[0], pair[1], b.down.trellis, b.gate.svh, b.up.svh, b.down.suh, one, inter, hidden, 1, null);
         made += 1;
     }
     const inner = try concat(s, parts[0..made]);

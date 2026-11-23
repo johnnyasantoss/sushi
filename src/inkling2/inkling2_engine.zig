@@ -7,6 +7,8 @@ const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
+const layer_weights = @import("../layer_weights.zig");
+const arch_moe = @import("../arch/moe.zig");
 const inkling2_state = @import("inkling2_state.zig");
 const inkling2_attention = @import("inkling2_attention.zig");
 const Trunk = trunk.Trunk;
@@ -191,6 +193,83 @@ fn bindInkling2Layers(
     zeros = .{ .ctx = null };
 }
 
+/// The routed experts (step 6A): per REAL layer, the stacked EXL3 switch bank out of the weight
+/// map's `switch_mlp` keys, the pack's dense router and its F32 selection bias, assembled exactly
+/// as the trunk's generic MoE branch assembles them (trunk.zig's `else if (layer_is_moe)` arm —
+/// `shell.moe_layers` stays null, option B). The router is then transposed and widened to f32
+/// once, mirroring the trunk's load-time widen under the arch's `widensRouter` hook, and the
+/// layer binds: `bindLinears` solves the router `Linear` (the default `arch/moe.routerLogits`
+/// path applies it), `bindSwitchParams` prices the banks into `switch_qp` for the forward's
+/// per-bank params, and `bindSharedGeometry` declines immediately (inkling has no shared expert).
+/// Every array here is either a weight-map alias (freed with the map) or a router copy appended
+/// to `owned` (State's `moe_owned`, evaluated with the shell and freed in `State.deinit`).
+fn bindInkling2Moe(
+    allocator: std.mem.Allocator,
+    config: model.ModelConfig,
+    weights: *Weights,
+    s: mlx.mlx_stream,
+    state: *inkling2_state.State,
+) !void {
+    const c = config.inkling2 orelse return error.MissingInkling2Config;
+    state.moe = try allocator.alloc(trunk.MoeMlpWeights, c.layers);
+    const banks = state.moe.?;
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    errdefer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(allocator);
+    }
+    var buf: [256]u8 = undefined;
+    for (0..c.layers) |i| {
+        const li: u32 = @intCast(i);
+        const bank = try trunk.loadSwitchMlpBank(weights, &buf, "model.llm", li, true, &config, s);
+        banks[i] = .{
+            .router_w = try bound(weights, try lname(&buf, i, ".mlp.gate.weight")),
+            .router_s = mlx.mlx_array_new(),
+            .router_b = mlx.mlx_array_new(),
+            .exl3_ragged = bank.ragged,
+            .switch_gate_w = bank.gate_w,
+            .switch_gate_s = bank.gate_s,
+            .switch_gate_b = bank.gate_b,
+            .switch_up_w = bank.up_w,
+            .switch_up_s = bank.up_s,
+            .switch_up_b = bank.up_b,
+            .switch_down_w = bank.down_w,
+            .switch_down_s = bank.down_s,
+            .switch_down_b = bank.down_b,
+            .shared_gate_w = mlx.mlx_array_new(),
+            .shared_gate_s = mlx.mlx_array_new(),
+            .shared_gate_b = mlx.mlx_array_new(),
+            .shared_up_w = mlx.mlx_array_new(),
+            .shared_up_s = mlx.mlx_array_new(),
+            .shared_up_b = mlx.mlx_array_new(),
+            .shared_down_w = mlx.mlx_array_new(),
+            .shared_down_s = mlx.mlx_array_new(),
+            .shared_down_b = mlx.mlx_array_new(),
+            .shared_expert_gate_w = null,
+            .shared_expert_gate_s = null,
+            .shared_expert_gate_b = null,
+            .expert_bias = try bound(weights, try lname(&buf, i, ".mlp.gate.bias")),
+            .route_norm = config.moe_route_norm,
+            .route_scale = config.router_scaling_factor,
+        };
+        const mw = &banks[i];
+        try layer_weights.maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned, allocator, s);
+        // Routing is f32 end to end (the arch's `moe` hooks): widen the router once here rather
+        // than per forward, exactly as the trunk's binder does.
+        if (arch_moe.widensRouter(&config) and mw.router_s.ctx == null and mlx.mlx_array_dtype(mw.router_w) != .float32) {
+            var w32 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(w32);
+            try mlx.check(mlx.mlx_astype(&w32, mw.router_w, .float32, s));
+            try owned.append(allocator, w32);
+            mw.router_w = w32;
+        }
+        try layer_weights.bindLinears(mw, &config);
+        layer_weights.bindSwitchParams(mw, &config);
+        try layer_weights.bindSharedGeometry(mw, &config, s);
+    }
+    state.moe_owned = try owned.toOwnedSlice(allocator);
+}
+
 /// The shell trunk + the bring-up bindings: embedding, its norm, the final norm, the head, and
 /// every per-layer attention array the forward reads out of `State`.
 pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
@@ -214,6 +293,9 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
     shell.lm_head_wt = try trunk.transposeBf16Weight(head, s);
     shell.arch_state.inkling2.embed_norm = try ownRef(embed_norm);
     try bindInkling2Layers(allocator, config, weights, s, &shell.arch_state.inkling2);
+    // The routed experts (step 6A): banks and routers land on State before the eval vector below,
+    // so `initInkling2`'s error path deinitializes whatever bound so far.
+    try bindInkling2Moe(allocator, config, weights, s, &shell.arch_state.inkling2);
     // The loop's cross-pass message queries (top level in the pack, F32 stored).
     shell.arch_state.inkling2.middle_cycle_cross_pass_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_queries", s);
     shell.arch_state.inkling2.middle_cycle_cross_pass_kv_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_kv_queries", s);
@@ -262,6 +344,24 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
         if (st.output_query.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.output_query);
         if (st.ones_v.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.ones_v);
         if (st.hist_zeros.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.hist_zeros);
+        // The MoE banks: the widened/transposed router copies are the only lazy work the bind
+        // made; the stacked switch banks and the router/bias aliases are already evaluated but
+        // ride along the way the trunk's own `appendWeightArrays` carries its layer arrays.
+        if (st.moe) |moe_banks| {
+            for (moe_banks) |mw| {
+                const mi = @typeInfo(@TypeOf(mw)).@"struct";
+                inline for (mi.field_names, mi.field_types) |name, F| {
+                    const val = @field(mw, name);
+                    if (F == mlx.mlx_array) {
+                        if (val.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, val);
+                    } else if (F == ?mlx.mlx_array) {
+                        if (val) |a| {
+                            if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
+                        }
+                    }
+                }
+            }
+        }
         try mlx.check(mlx.mlx_eval(vec));
     }
     log.info("[inkling2] trunk bound: embed {d}x{d}, head {d}x{d}, {d} layers\n", .{
