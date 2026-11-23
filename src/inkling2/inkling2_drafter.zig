@@ -66,7 +66,7 @@ pub const Cache = struct {
         return null;
     }
 
-    pub fn truncate(self: *Cache, len: usize, s: mlx.mlx_stream) !void {
+    pub fn truncate(self: *const Cache, len: usize, s: mlx.mlx_stream) !void {
         try self.st.truncate(len, s);
     }
 

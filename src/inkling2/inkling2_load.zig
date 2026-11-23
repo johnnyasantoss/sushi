@@ -303,6 +303,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
         defer _ = std.c.close(fd);
         var header = try expert_io.SafetensorsHeader.read(allocator, fd);
         defer header.deinit();
+        if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
         var tensors = header.parsed.value.object.iterator();
         while (tensors.next()) |entry| {
             const key = entry.key_ptr.*;
@@ -398,6 +399,7 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
             defer _ = std.c.close(fd);
             var header = try expert_io.SafetensorsHeader.read(allocator, fd);
             defer header.deinit();
+            if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
             var tensors = header.parsed.value.object.iterator();
             while (tensors.next()) |entry| {
                 const key = entry.key_ptr.*;
@@ -405,6 +407,7 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
                 if (!std.mem.startsWith(u8, key, start)) return error.UnexpectedExpertKey;
                 const leaf = expertLeaf(key[start.len..]) orelse return error.UnexpectedExpertKey;
                 if (!keepsExpertLeaf(leaf)) continue; // mcg: asserted at load, never resident
+                if (entry.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
                 const offs = (entry.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader).array.items;
                 if (offs.len != 2 or offs[0] != .integer or offs[1] != .integer) return error.InvalidSafetensorsHeader;
                 const lo = offs[0].integer;
@@ -425,9 +428,11 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
         defer _ = std.c.close(fd);
         var header = try expert_io.SafetensorsHeader.read(allocator, fd);
         defer header.deinit();
+        if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
         var tensors = header.parsed.value.object.iterator();
         while (tensors.next()) |entry| {
             if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__")) continue;
+            if (entry.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
             const offs = (entry.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader).array.items;
             if (offs.len != 2 or offs[0] != .integer or offs[1] != .integer) return error.InvalidSafetensorsHeader;
             const lo = offs[0].integer;
