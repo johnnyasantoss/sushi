@@ -40,8 +40,9 @@ pub const config_facts: arch_config.Facts = .{
     .thinks_by_default = true,
     .thinking_off_checkpoint = false,
     .renders_own_chat_template = true,
-    .no_mtp_head = true,
-    .mtp_unserved = true,
+    // Step 7: the pack's `mtp.safetensors` sidecar IS a served head — the Markov drafter
+    // binds when the resolved `mtp_override` keeps it; `skips_mtp_weights_when_off` stays
+    // so `--no-mtp` drops the sidecar bytes from both the map and the bill.
     .skips_mtp_weights_when_off = true,
     .state_beside_kv = true,
     .conv_window = true,
@@ -132,9 +133,10 @@ test "a model stamped as inkling2 is dispatched to inkling2" {
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
 }
 
-test "an inkling2 config states no MTP head during the bring-up" {
+test "an inkling2 config serves its MTP head and is not hyper-connected" {
     const config = Config{ .model_type = "inkling2_loop" };
-    try std.testing.expect(arch_config.fact(&config, "no_mtp_head"));
-    try std.testing.expect(arch_config.fact(&config, "mtp_unserved"));
+    try std.testing.expect(!arch_config.fact(&config, "no_mtp_head"));
+    try std.testing.expect(!arch_config.fact(&config, "mtp_unserved"));
+    try std.testing.expect(arch_config.fact(&config, "skips_mtp_weights_when_off"));
     try std.testing.expect(!arch_config.hyperConnected(&config));
 }

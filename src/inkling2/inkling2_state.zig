@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
 const inkling2_attention = @import("inkling2_attention.zig");
+const inkling2_mtp = @import("inkling2_mtp.zig");
 const Trunk = trunk.Trunk;
 
 pub const State = struct {
@@ -101,6 +102,10 @@ pub const State = struct {
     /// The `attn_res` output query (step 5, reference inkling2.cpp:489): the final mix's
     /// (1, dim) F32 query at `model.llm.attn_res.output_query`.
     output_query: mlx.mlx_array = .{ .ctx = null },
+    /// The MTP / Markov-RNN head (step 7), bound from `mtp.safetensors` at load when the
+    /// sidecar was loaded (the resolved `mtp_override` kept it); null = no head to draft
+    /// from. The per-request half lives in the drafter's `Cache`.
+    mtp: ?inkling2_mtp.Mtp = null,
 
     /// Frees what the load bound for the arch's own use; the trunk frees what it aliased from the map.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
@@ -163,6 +168,10 @@ pub const State = struct {
         self.middle_cycle_cross_pass_kv_queries = .{ .ctx = null };
         if (self.output_query.ctx != null) _ = mlx.mlx_array_free(self.output_query);
         self.output_query = .{ .ctx = null };
+        if (self.mtp) |*m| {
+            m.deinit(allocator);
+            self.mtp = null;
+        }
     }
 
     /// The bring-up keeps no per-request state; the slots' shared caches serve it.
