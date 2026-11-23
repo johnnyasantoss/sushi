@@ -75,7 +75,7 @@ fn indexOfThinkCloseTagIn(tags: *Tags, text: []const u8, from: usize) ?TagAt {
 }
 
 /// Where a thought's close stands in the text a stream holds.
-pub const ThoughtClose = struct { pos: usize, len: usize, is_channel: bool };
+pub const ThoughtClose = struct { pos: usize, len: usize, is_channel: bool, is_inkling: bool };
 
 /// Which family opened the current thought (`.any` when opened by the prompt template without a literal opener).
 pub const ThoughtStyle = enum { any, think, channel };
@@ -793,7 +793,6 @@ pub const ThinkSplit = struct {
     }
 };
 
-/// True when a rendered generation prompt ends inside a think block the
 /// A think block the MODEL opens when the template did not: a bare `<think>` token, or
 /// Gemma 4's TWO tokens, the `<|channel>` marker (dropped from visible deltas) then the
 /// word `thought`. `channel_armed` = the previous delta was that marker and nothing visible
@@ -803,6 +802,15 @@ pub fn modelThinkOpener(reading: Reading, channel_armed: bool, token_text: []con
     if (channel_armed and reading.readsChannel() and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
     return null;
 }
+
+/// Inkling's channel tags — each one special token in the pack's vocabulary, so
+/// exact-match filtering and latching at the delta level are complete (a tag can
+/// never be split across deltas). The think opener latches before the marker
+/// filter below, so its bytes seed the thought instead of being dropped.
+pub const INKLING_THINKING_TAG = "<|content_thinking|>";
+pub const INKLING_TEXT_TAG = "<|content_text|>";
+pub const INKLING_END_TAG = "<|end_message|>";
+pub const INKLING_MODEL_TAG = "<|message_model|>";
 
 /// Control-channel marker TOKENS that must never appear in a visible stream
 /// delta. Every entry is a single special token in its family's vocab, so
