@@ -1,13 +1,16 @@
 //! Inkling-2-Mini's own load (the `load` slot of `arch.zig`): the shared loaders see only `model*.safetensors`
 //! shards and expect the repo's trunk naming, so this pack's walk is the arch's. It reads the dense shards
-//! (`dense-*.safetensors`) and keeps `model.llm.*` except the routed expert leaves — the banks (`exl3-layer-*`),
-//! the vision tower and the unindexed `mtp.safetensors` arrive with their own steps.
+//! (`dense-*.safetensors`) and keeps `model.llm.*` except the routed expert leaves — the banks (`exl3-layer-*`)
+//! and the vision tower arrive with their own steps, and the unindexed `mtp.safetensors` sidecar is opened
+//! here too (step 7), gated on the resolved `mtp_override`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const log = @import("../log.zig");
+const trunk_mod = @import("../trunk.zig");
 const expert_io = @import("../expert_io.zig");
 const weights_where = @import("../weights_where.zig");
+const inkling2_mtp = @import("inkling2_mtp.zig");
 const expert_exl3 = @import("sushi_exl3").format;
 const ModelConfig = model.ModelConfig;
 
@@ -278,6 +281,40 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
         for (0..c.layers) |l| try stackLayerExperts(allocator, &reader, &loaded, config, model_dir, @intCast(l));
         log.info("[inkling2] stacked {d} expert layers into switch_mlp banks\n", .{c.layers});
     };
+    // The MTP head (step 7): `mtp.safetensors` is unindexed (never in
+    // `model.safetensors.index.json`), so the arch opens it itself — kept whenever the
+    // resolved `mtp_override` does not say `--no-mtp`, which is also when the engine will
+    // bind a head from these tensors. The bill's `mtp_on` gate is the same decision.
+    var sidecar_tensors: usize = 0;
+    if (config.inkling2) |c| if (c.mtp != null and config.mtp_override != false) {
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp.safetensors", .{model_dir}, 0);
+        defer allocator.free(path);
+        const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+        defer _ = std.c.close(fd);
+        var header = try expert_io.SafetensorsHeader.read(allocator, fd);
+        defer header.deinit();
+        var tensors = header.parsed.value.object.iterator();
+        while (tensors.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (std.mem.eql(u8, key, "__metadata__")) continue;
+            const read = try model.readSafetensorArray(&reader, fd, &header, entry.value_ptr.*);
+            const value = read.array;
+            var value_owned = true;
+            defer if (value_owned) {
+                _ = mlx.mlx_array_free(value);
+            };
+            const owned = try allocator.dupe(u8, key);
+            var key_owned = true;
+            defer if (key_owned) allocator.free(owned);
+            const gop = try loaded.map.getOrPut(owned);
+            if (gop.found_existing) return error.DuplicateTensor;
+            gop.value_ptr.* = value;
+            value_owned = false;
+            key_owned = false;
+            sidecar_tensors += 1;
+        }
+        log.info("[inkling2] MTP sidecar: {d} tensors from mtp.safetensors\n", .{sidecar_tensors});
+    };
     log.info("[inkling2] loaded {d} resident tensors from {d} shards ({d} copied, {d} MB mapped)\n", .{ loaded.count(), shards.items.len, copied, mapped_bytes >> 20 });
     return loaded;
 }
@@ -287,7 +324,6 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 /// stacker inserts under (the indexed scan would bill a different set: it walks `model*.safetensors`
 /// only, which is why the arch hook outranks it).
 pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    _ = mtp_on; // The MTP sidecar is unindexed; its step adds its own bytes.
     const parts = Parts{ .vision = load_vision };
     var shards = try denseShards(io, allocator, model_dir);
     defer weights_where.freeShardNames(allocator, &shards);
@@ -341,7 +377,49 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
             }
         }
     };
+    // The MTP sidecar (step 7): its bytes under the same `mtp_on` decision the map's
+    // insert takes (`mtp_override == false` loads none and bills none), so the cold-load
+    // bill and the resident map stay in lockstep — the indexed scan would never see an
+    // unindexed file, which is exactly why this arch hook outranks it.
+    if (mtp_on) if (config.inkling2) |c| if (c.mtp != null) {
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp.safetensors", .{model_dir}, 0);
+        defer allocator.free(path);
+        const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+        defer _ = std.c.close(fd);
+        var header = try expert_io.SafetensorsHeader.read(allocator, fd);
+        defer header.deinit();
+        var tensors = header.parsed.value.object.iterator();
+        while (tensors.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__")) continue;
+            const offs = (entry.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader).array.items;
+            if (offs.len != 2 or offs[0] != .integer or offs[1] != .integer) return error.InvalidSafetensorsHeader;
+            const lo = offs[0].integer;
+            const hi = offs[1].integer;
+            if (hi < lo) return error.InvalidSafetensorsHeader;
+            total += @intCast(hi - lo);
+        }
+    };
     return total;
+}
+
+/// Whether the pack ships the head the arch drafts with: the unindexed `mtp.safetensors`
+/// beside the dense shards (the shared readers never walk it; `model_load` asks this to
+/// settle the MTP default before the load).
+pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    _ = allocator;
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
+    defer dir.close(io);
+    _ = dir.statFile(io, "mtp.safetensors", .{}) catch return false;
+    return true;
+}
+
+/// The head's pre-request warm (the qwen4 pattern): two draft rounds — a short context
+/// with no window mask and a long one that exercises the local layers' masked SDPA — JIT
+/// every pipeline before the first request instead of inside it. Skipped when the load
+/// bound no head (`--no-mtp`).
+pub fn warmVerify(config: *const ModelConfig, xfm: *trunk_mod.Trunk, _: u32, _: trunk_mod.KVQuantConfig) !void {
+    if (xfm.arch_state.inkling2.mtp == null) return;
+    try inkling2_mtp.warm(xfm.allocator, config, xfm);
 }
 
 test "the keep filter reads the dense trunk and leaves the banks, the tower unless asked, and the head" {

@@ -382,9 +382,11 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.num_hidden_layers = depth;
     for (0..depth) |v| config.layer_is_global[v] = c.isFull(c.realLayer(v));
     config.quant_bits = c.quant_bits;
-    // Text-only bring-up: the MTP drafter and the PE tower come online in their own steps.
+    // Text-only bring-up: the MTP drafter (step 7) reads the pack's `mtp_config` and the
+    // PE tower comes online in its own step. `mtp_layers` is what the shared machinery
+    // (billing, the head's depth caps) keys a served head on.
     config.has_vision = false;
-    config.mtp_layers = 0;
+    config.mtp_layers = if (c.mtp) |m| m.layers else 0;
     config.inkling2 = c;
 }
 

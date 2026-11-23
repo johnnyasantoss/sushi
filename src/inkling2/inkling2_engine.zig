@@ -11,6 +11,7 @@ const layer_weights = @import("../layer_weights.zig");
 const arch_moe = @import("../arch/moe.zig");
 const inkling2_state = @import("inkling2_state.zig");
 const inkling2_attention = @import("inkling2_attention.zig");
+const inkling2_mtp = @import("inkling2_mtp.zig");
 const Trunk = trunk.Trunk;
 const Weights = trunk.Weights;
 
@@ -301,6 +302,15 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
     shell.arch_state.inkling2.middle_cycle_cross_pass_kv_queries = try boundF32(weights, "model.llm.middle_cycle_cross_pass_kv_queries", s);
     // The attn_res output query (step 5, reference inkling2.cpp:489): the final mix's query.
     shell.arch_state.inkling2.output_query = try boundQuery(weights, "model.llm.attn_res.output_query", s);
+    // The MTP head (step 7): bound from the sidecar's 54 tensors when the load kept them
+    // (`mtp_override == false` drops them in `inkling2_load.weights`); the map probe inside
+    // `bind` is what decides — no sidecar, no head, and `headOf` then refuses the drafter.
+    if (config.mtp_override != false) {
+        if (try inkling2_mtp.bind(allocator, s, &config, weights, head)) |m| {
+            shell.arch_state.inkling2.mtp = m;
+            log.info("[inkling2] MTP head bound: {d} draft layers, markov rank {d}, block {d}, fuse {d} taps\n", .{ m.cfg.layers, m.cfg.markov_rank, m.cfg.block, inkling2_mtp.TAPS });
+        }
+    }
     {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -342,6 +352,13 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
         if (st.middle_cycle_cross_pass_queries.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.middle_cycle_cross_pass_queries);
         if (st.middle_cycle_cross_pass_kv_queries.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.middle_cycle_cross_pass_kv_queries);
         if (st.output_query.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.output_query);
+        // The MTP head's bound and derived arrays (the fold's matmuls ride along), so the
+        // load evaluates them with everything else instead of inside the first draft.
+        if (st.mtp) |*mh| {
+            for (mh.owned) |a| {
+                if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
+            }
+        }
         if (st.ones_v.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.ones_v);
         if (st.hist_zeros.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, st.hist_zeros);
         // The MoE banks: the widened/transposed router copies are the only lazy work the bind

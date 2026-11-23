@@ -281,6 +281,20 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     errdefer _ = mlx.mlx_array_free(emb_normed);
 
     const entries = ctx.ssm_entries orelse return error.UnimplementedInkling2SsmState;
+    // A rejected round's rollback restores windows through the shared `[1, K-1, C]` helper
+    // (the GDN batch convention); inkling2's windows carry no batch axis — squeeze the
+    // restored shape back so `histSlice`'s 2-D branch and the writeback stay consistent.
+    for (entries) |*e| {
+        if (e.conv_state.ctx != null and mlx.getShape(e.conv_state).len == 3) {
+            const sh = mlx.getShape(e.conv_state);
+            var sq = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sq);
+            const sq_shape = [_]c_int{ sh[1], sh[2] };
+            try mlx.check(mlx.mlx_reshape(&sq, e.conv_state, &sq_shape, 2, s));
+            _ = mlx.mlx_array_free(e.conv_state);
+            e.conv_state = sq;
+        }
+    }
     if (ctx.batch_slots != null) return error.UnimplementedInkling2BatchedDecode;
     const offset: usize = ctx.moe_seq_offset.*;
     const rows: c_int = @intCast(mlx.getShape(token_ids)[1]);
@@ -306,6 +320,27 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     _ = mlx.mlx_array_free(emb_normed);
     emb_normed = .{ .ctx = null };
     errdefer _ = mlx.mlx_array_free(cur);
+
+    // MTP feature taps (step 7): when a capture is armed, the four `target_layer_ids`
+    // hiddens ride `capture_hidden(_all)` as ONE `4*dim` feature row per token —
+    // `[tap 5, tap 23, tap 41, final-norm]`. The first three are the residual stream AFTER
+    // their visit completes (the repo's DFlash contract — `hidden_states[i+1]` semantics,
+    // `model_handle.zig:25-28`); the id==depth sentinel (48) is the trunk's FINAL-NORM
+    // OUTPUT, matching vLLM's target capture exactly (`Inkling2DSparkConfig`: "the last id,
+    // the target's num_layer_visits, is its final-norm output"; `model.py` appends `out`
+    // after the layer loop) — which is `final` below, the very vector the lm_head consumes.
+    // (vLLM reads the first three taps as the AttnRes partial ENTERING each visit — one
+    // visit earlier than this contract's after-visit reading; ids and sentinel follow the
+    // contract as written, and the discrepancy is flagged for the runtime KLD check.)
+    const mtp_taps: ?[3]usize = if (c.mtp) |mp| blk: {
+        if (mp.n_targets != 4) break :blk null; // one feature row is exactly four taps
+        if (ctx.capture_hidden == null and ctx.capture_hidden_all == null) break :blk null;
+        break :blk .{ mp.targets[0], mp.targets[1], mp.targets[2] };
+    } else null;
+    var tap_rows: [3]?mlx.mlx_array = .{ null, null, null };
+    defer for (&tap_rows) |*t| {
+        if (t.*) |a| _ = mlx.mlx_array_free(a);
+    };
 
     // The pre-attention snapshots the loop messages (step 4) and the `attn_res` mix (step 5)
     // read; each appended snapshot is owned by the list and freed with it.
@@ -335,10 +370,10 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     // either one) and the mix softmax's 1/sqrt(dim) kq_scale.
     var ones_dim = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ones_dim);
-    try mlx.check(mlx.mlx_ones(&ones_dim, &[_]c_int{ dim }, 1, .float32, s));
+    try mlx.check(mlx.mlx_ones(&ones_dim, &[_]c_int{dim}, 1, .float32, s));
     var ones_join = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ones_join);
-    try mlx.check(mlx.mlx_ones(&ones_join, &[_]c_int{ 2 * dim }, 1, .float32, s));
+    try mlx.check(mlx.mlx_ones(&ones_join, &[_]c_int{2 * dim}, 1, .float32, s));
     const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
     const inv_sqrt = mlx.mlx_array_new_data(&kq_scale, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(inv_sqrt);
@@ -736,6 +771,26 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         const ffn_out = try ink.convolve(s, &l.mlp_sconv, &hffn, ffn2, null, kvh, hd);
         defer _ = mlx.mlx_array_free(ffn_out);
 
+        // PLD spec-verify capture (step 7): the conv1d input `[1, (K-1)+T, 6656]` — the
+        // pre-verify window above the four chunk inputs (the row convention
+        // `ssmRollbackFromCapture` slices at `1+accepted`) — so a rejected round rolls the
+        // windows back without a re-forward. Armed only by `ctx.capture_ssm_seq` (the verify
+        // pass); a fresh entry has no window yet, and the round-end cleanup frees it.
+        if (ctx.capture_ssm_seq and entries[v].conv_state.ctx != null and
+            mlx.getShape(entries[v].conv_state).len == 2 and mlx.getShape(entries[v].conv_state)[0] == hrows)
+        {
+            const ffn2_32 = try toF32(s, ffn2); // the capture rides the windows' f32
+            defer _ = mlx.mlx_array_free(ffn2_32);
+            const chunk4 = try concat(s, &[_]mlx.mlx_array{ k, v0, o1, ffn2_32 }, 1); // (T, 6656)
+            defer _ = mlx.mlx_array_free(chunk4);
+            const combined = try concat(s, &[_]mlx.mlx_array{ entries[v].conv_state, chunk4 }, 0); // (K-1+T, 6656)
+            defer _ = mlx.mlx_array_free(combined);
+            const cap_shape = [_]c_int{ 1, hrows + rows, 2 * kvch + 2 * dim };
+            const cap = try reshape(s, combined, &cap_shape);
+            if (entries[v].spec_conv_input.ctx != null) _ = mlx.mlx_array_free(entries[v].spec_conv_input);
+            entries[v].spec_conv_input = cap;
+        }
+
         // ── entry-window writeback: the four convolved channels' next history rows — k, v,
         //    attn-post and now ffn-post — replacing the entry's stored window ──
         var win = try concat(s, &[_]mlx.mlx_array{ hk, hv, hap, hffn }, 1);
@@ -746,7 +801,25 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         win = .{ .ctx = null };
 
         cur = try add(s, ffn_inp, ffn_out);
+
+        // Tap stash: the after-visit stream at visits 5/23/41 (see `mtp_taps` above).
+        if (mtp_taps) |ids| {
+            for (0..3) |ti| if (v == ids[ti]) {
+                if (tap_rows[ti]) |old| _ = mlx.mlx_array_free(old);
+                tap_rows[ti] = null;
+                var r = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(r);
+                try mlx.check(mlx.mlx_array_set(&r, cur));
+                tap_rows[ti] = r;
+            };
+        }
     }
+
+    // Every forward consumes its rows on the sequence axis (the qwen4/mimo/qwen35 rule):
+    // the next visit's conv window, sliding view and log-scale tau read the absolute
+    // position. Without this the offset stays 0 and the MTP rollback's
+    // `truncate(snap + 1 + accepted)` collapses the KV to the committed rows alone.
+    ctx.moe_seq_offset.* += @intCast(rows);
 
     // ── final mix (step 5, reference inkling2.cpp:489): the output query mixes the block
     //    outputs and the stream into the head's input — blocks is never empty (visit 0
@@ -771,6 +844,37 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         final = try self.rmsNorm(flat, self.final_norm);
     }
     errdefer _ = mlx.mlx_array_free(final);
+    if (mtp_taps != null) {
+        // `[1, rows, 4*dim]` = the three stashed taps + the final-norm output, handed to
+        // the armed capture targets — one feature row per token for the Markov drafter.
+        var parts: [4]mlx.mlx_array = undefined;
+        var nparts: usize = 0;
+        defer {
+            for (parts[0..nparts]) |p| _ = mlx.mlx_array_free(p);
+        }
+        for (0..3) |ti| {
+            const t = tap_rows[ti] orelse return error.MissingInkling2MtpTap;
+            parts[nparts] = try reshape(s, t, &[_]c_int{ 1, rows, dim });
+            nparts += 1;
+        }
+        parts[nparts] = try ownRef(final);
+        nparts += 1;
+        const feats = try concat(s, &parts, 2);
+        defer _ = mlx.mlx_array_free(feats);
+        if (ctx.capture_hidden_all) |target| {
+            try mlx.check(mlx.mlx_array_set(target, feats));
+        }
+        if (ctx.capture_hidden) |target| {
+            const fsh = mlx.getShape(feats);
+            var last = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(last);
+            const st3 = [_]c_int{ 0, rows - 1, 0 };
+            const sp3 = [_]c_int{ 1, rows, fsh[2] };
+            const ss3 = [_]c_int{ 1, 1, 1 };
+            try mlx.check(mlx.mlx_slice(&last, feats, &st3, 3, &sp3, 3, &ss3, 3, s));
+            try mlx.check(mlx.mlx_array_set(target, last));
+        }
+    }
     if (ctx.skip_lm_head) return final;
     var logits = try self.lmHeadProject(final, ctx.argmax_only);
     _ = mlx.mlx_array_free(final);
