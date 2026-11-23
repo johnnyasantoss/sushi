@@ -8,7 +8,7 @@ pub const fixtures = @import("inkling2_fixtures.zig");
 
 // The checkpoint's template sorts tool-call arguments with `dictsort`, which the engine cannot parse; the fixture
 // is the same template on the engine's vocabulary (`keys() | sort` renders the same bytes), pinned to the encoder.
-pub const pin: arch_chat.Pin = .{ .template = @embedFile("../fixtures/inkling2_chat_template.jinja"), .image_placeholder = null };
+pub const pin: arch_chat.Pin = .{ .template = @embedFile("../fixtures/inkling2_chat_template.jinja"), .image_placeholder = "<|unused_200054|>" };
 
 /// The template reads `reasoning_effort` on sushi's ladder dialect, so the served words are low (0.2), medium (0.7)
 /// and xhigh (0.99); high and max fold to xhigh. The template's own `none`, `minimal` and `high` spellings are not

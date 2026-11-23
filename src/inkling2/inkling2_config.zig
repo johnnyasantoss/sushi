@@ -406,11 +406,27 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.num_hidden_layers = depth;
     for (0..depth) |v| config.layer_is_global[v] = c.isFull(c.realLayer(v));
     config.quant_bits = c.quant_bits;
-    // Text-only bring-up: the MTP drafter (step 7) reads the pack's `mtp_config` and the
-    // PE tower comes online in its own step. `mtp_layers` is what the shared machinery
-    // (billing, the head's depth caps) keys a served head on.
-    config.has_vision = false;
+    // `mtp_layers` is what the shared machinery (billing, the head's depth caps) keys a
+    // served head on; the tower claims only when the pack ships `vision_config`.
     config.mtp_layers = if (c.mtp) |m| m.layers else 0;
+    config.has_vision = c.vision != null;
+    if (c.vision) |v| {
+        // The pad the template renders for one image part (`<|unused_200054|>` =
+        // processor_config.image_token): the pack's config.json carries no key for it.
+        config.image_token_id = 200054;
+        // The shared ViT geometry the encode bills and fit checks read
+        // (request_media.visionEncodeBill, server.towerFitFault key off
+        // qv_heads/qv_patch/qv_out_hidden), stamped from vision_config like dsv41/glm5/qwen do.
+        config.qv_depth = v.layers;
+        config.qv_hidden = v.dim;
+        config.qv_heads = v.heads;
+        config.qv_head_dim = v.headDim();
+        config.qv_intermediate = v.inter;
+        config.qv_out_hidden = v.text_dim;
+        config.qv_patch = v.patch;
+        config.qv_temporal_patch = v.temporal;
+        config.qv_merge = v.merge;
+    }
     config.inkling2 = c;
 }
 
