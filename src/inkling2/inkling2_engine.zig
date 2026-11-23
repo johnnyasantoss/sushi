@@ -8,6 +8,7 @@ const log = @import("../log.zig");
 const model = @import("../model.zig");
 const trunk = @import("../trunk.zig");
 const kv_quant = @import("../kv_quant.zig");
+const imatrix_capture = @import("../imatrix.zig");
 const layer_weights = @import("../layer_weights.zig");
 const arch_moe = @import("../arch/moe.zig");
 const inkling2_state = @import("inkling2_state.zig");
@@ -320,6 +321,19 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
         shell.arch_state.inkling2.deinit(allocator);
         shell.deinitTrunk();
     }
+    // The capture and warmup forwards reach the trunk through `defaultCtx`, which reads the
+    // SHELL's entries; the serve path attaches per-slot ones instead (scheduler.zig mirrors
+    // this predicate). A module shell therefore carries its own for every off-slot forward —
+    // without them the kld capture's staged loads and the generic warmup refuse.
+    if (config.needsSsmEntries()) {
+        const entries = try allocator.alloc(trunk.SSMCacheEntry, config.num_hidden_layers);
+        for (entries) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+        shell.ssm_entries = entries;
+    }
+    // The convert step's activation capture: armed from the environment (the capture sets
+    // `imatrix.rows_request` around each staged load), null otherwise — the generic init
+    // arms the same collector through its expert-stream parts.
+    shell.imatrix = try imatrix_capture.Collector.forModel(allocator, s, config.model_type, config.num_hidden_layers, @intCast(config.num_experts));
     try materializeAffine(allocator, config, weights, s);
     const emb = try bound(weights, "model.llm.embed.weight");
     const embed_norm = try bound(weights, "model.llm.embed_norm.weight");

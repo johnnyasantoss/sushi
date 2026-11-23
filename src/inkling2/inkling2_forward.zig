@@ -275,6 +275,10 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         _ = mlx.mlx_array_free(h);
         h = try self.embedding(token_ids);
     }
+    // The tower's rows land at the image pads of the RAW embedding stream, before the
+    // embed norm — the splice every other arch takes (qwen4_forward.zig:1897); the helper
+    // frees `h` and returns the spliced replacement, or `h` itself off prefill.
+    h = try self.applyVisionEmbeddingsWith(ctx, h, token_ids);
     var emb_normed = try self.rmsNorm(h, state.embed_norm);
     _ = mlx.mlx_array_free(h);
     h = .{ .ctx = null };
@@ -320,6 +324,11 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     _ = mlx.mlx_array_free(emb_normed);
     emb_normed = .{ .ctx = null };
     errdefer _ = mlx.mlx_array_free(cur);
+    // Boundary zero (the kld/capture input slot): the residual entering the first layer —
+    // the embed-normed stream, before any visit (qwen35_forward.zig:40).
+    if (ctx.capture_layers) |cl| if (cl.input) |slot| {
+        _ = mlx.mlx_array_set(slot, cur);
+    };
 
     // MTP feature taps (step 7): when a capture is armed, the four `target_layer_ids`
     // hiddens ride `capture_hidden(_all)` as ONE `4*dim` feature row per token —
@@ -758,6 +767,19 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         defer if (routing.gate_logit.ctx != null) {
             _ = mlx.mlx_array_free(routing.gate_logit);
         };
+        // The convert step's activation capture records this layer's MLP input rows and
+        // global expert ids here, exactly where the generic MoE path records its own
+        // (`observeGateUp` is a no-op with no collector armed). Both sides are flattened
+        // to [rows, dim]/[rows, top_k]: the routing hands back [1, rows, top_k].
+        if (self.imatrix) |col| {
+            const xsh = mlx.getShape(normed);
+            const x2 = try reshape(s, normed, &[_]c_int{ rows, @intCast(xsh[xsh.len - 1]) });
+            defer _ = mlx.mlx_array_free(x2);
+            const ish = mlx.getShape(routing.inds);
+            const ids2d = try reshape(s, routing.inds, &[_]c_int{ rows, @intCast(ish[ish.len - 1]) });
+            defer _ = mlx.mlx_array_free(ids2d);
+            try col.observeGateUp(real, x2, ids2d);
+        }
         const expert_x = try reshape(s, normed, &[_]c_int{ 1, rows, dim });
         defer _ = mlx.mlx_array_free(expert_x);
         // verify_rows is the resident path's: no routing override reaches this forward
@@ -801,6 +823,16 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         win = .{ .ctx = null };
 
         cur = try add(s, ffn_inp, ffn_out);
+
+        // The capture contract (`hidden_states[visit+1]`, model_handle.zig:25-28): the
+        // residual after this visit's FFN add — the boundary the kld/capture chain reads
+        // for the next layer (qwen35_forward.zig:83). Matched on the VISIT index: the
+        // loop-expanded depth is what `target_layer_ids`-style ids address.
+        if (ctx.capture_layers) |cl| {
+            for (cl.ids, 0..) |id, ki| {
+                if (@as(usize, id) == v) _ = mlx.mlx_array_set(&cl.out[ki], cur);
+            }
+        }
 
         // Tap stash: the after-visit stream at visits 5/23/41 (see `mtp_taps` above).
         if (mtp_taps) |ids| {
