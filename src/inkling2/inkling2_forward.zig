@@ -9,14 +9,19 @@
 //! restarts every later pass from it and mixes the previous pass's blocks into the attention
 //! inputs as controller-gated messages; the `attn_res` mix (5) re-derives the attention inputs
 //! from the block outputs on a real layer above 0 and mixes the output query into the head's
-//! input. The routed experts (6) land in their own step: until then a layer's FFN passes its
-//! residual through untouched and the ffn-post history channel stays zeros.
+//! input. The routed experts (6) then take the post-attention stream: the `attn_res` mlp query
+//! mixes the block outputs, the loop's mlp message controls that mix where a pass carries one,
+//! the mlp norm feeds the f32 sigmoid-bias router and the SITU experts, and the convolved
+//! result adds back into the stream — the entry-window writeback collecting all four channels'
+//! convolve-replaced tails together.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const dflash = @import("../dflash.zig");
 const ink = @import("inkling2_attention.zig");
 const inkling2_state = @import("inkling2_state.zig");
+const sushi_exl3 = @import("sushi_exl3");
+const arch_moe = @import("../arch/moe.zig");
 const Trunk = trunk.Trunk;
 const ForwardCtx = trunk.ForwardCtx;
 
@@ -302,11 +307,6 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     emb_normed = .{ .ctx = null };
     errdefer _ = mlx.mlx_array_free(cur);
 
-    // The ffn-post history channel never moves in step 3: one shared zero block per forward.
-    var ffn_zeros = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ffn_zeros);
-    try mlx.check(mlx.mlx_zeros(&ffn_zeros, &[_]c_int{ hrows, dim }, 2, .float32, s));
-
     // The pre-attention snapshots the loop messages (step 4) and the `attn_res` mix (step 5)
     // read; each appended snapshot is owned by the list and freed with it.
     var blocks: std.ArrayList(mlx.mlx_array) = .empty;
@@ -342,6 +342,9 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
     const inv_sqrt = mlx.mlx_array_new_data(&kq_scale, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(inv_sqrt);
+
+    // The routed experts (step 6, bound by 6A): every real layer's EXL3 bank and dense router.
+    const moe_ws = state.moe orelse return error.MissingInkling2Moe;
 
     for (0..visits) |v| {
         const real = c.realLayer(v);
@@ -665,18 +668,9 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         var contrib = try ink.convolve(s, &l.attn_sconv, &hap, o1, null, kvh, hd);
         defer _ = mlx.mlx_array_free(contrib);
 
-        // ── entry-window writeback: the three convolved channels' next history rows plus the
-        //    (still zero) ffn-post block, replacing the entry's stored window ──
-        var win = try concat(s, &[_]mlx.mlx_array{ hk, hv, hap, ffn_zeros }, 1);
-        errdefer _ = mlx.mlx_array_free(win);
-        if (entries[v].conv_state.ctx != null) _ = mlx.mlx_array_free(entries[v].conv_state);
-        entries[v].conv_state = win;
-        entries[v].initialized = true;
-        win = .{ .ctx = null };
-
         // ── attention residual: a block's first visit starts a fresh stream from the snapshot,
-        //    later ones add the contribution into the pre-attention stream. The FFN is steps
-        //    4–6 — cur carries the attention residual only ──
+        //    later ones add the contribution into the pre-attention stream; the routed experts
+        //    take this post-attention stream as their residual input ──
         var inp = cur;
         cur = .{ .ctx = null };
         defer _ = mlx.mlx_array_free(inp);
@@ -688,6 +682,70 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         } else {
             cur = try add(s, inp, contrib);
         }
+
+        // ── routed experts (step 6, reference inkling2.cpp:456-485): the post-attention stream
+        //    is the FFN's residual input; the `attn_res` mlp query mixes the block outputs, the
+        //    loop's mlp message controls that mix where a pass carries one, the mlp norm feeds
+        //    the f32 sigmoid-bias router and the SITU experts, and the convolved result adds
+        //    back into the stream ──
+        const ffn_inp = cur;
+        cur = .{ .ctx = null };
+        defer _ = mlx.mlx_array_free(ffn_inp);
+        const mixed = try mix(self, s, blocks.items, ffn_inp, l.attn_res.mlp_query, ones_dim, inv_sqrt);
+        defer _ = mlx.mlx_array_free(mixed);
+        const mixed_r = try reshape(s, mixed, &[_]c_int{ rows, dim });
+        defer _ = mlx.mlx_array_free(mixed_r);
+        var stream = mixed_r;
+        var stream_owned = false;
+        defer {
+            if (stream_owned) _ = mlx.mlx_array_free(stream);
+        }
+        if (messages[3]) |msg| {
+            // pass>=2 core visits only (reference :461-464); the mix stands without one.
+            stream = try control(self, s, mixed_r, msg, &l.ctrl.mlp, ones_join, ones_dim);
+            stream_owned = true;
+        }
+        const mlp_bf = try toBf16(s, stream);
+        defer _ = mlx.mlx_array_free(mlp_bf);
+        const normed = try self.rmsNorm(mlp_bf, l.mlp_norm);
+        defer _ = mlx.mlx_array_free(normed);
+        const normed_f = try toF32(s, normed);
+        defer _ = mlx.mlx_array_free(normed_f);
+        const router_x = try reshape(s, normed_f, &[_]c_int{ 1, rows, dim });
+        defer _ = mlx.mlx_array_free(router_x);
+        const mw = &moe_ws[real];
+        const logits = if (try arch_moe.routerLogits(self, router_x, mw)) |given| given else try mw.router.apply(self.linearCtx(), router_x);
+        defer _ = mlx.mlx_array_free(logits);
+        const bias = mw.expert_bias orelse return error.MissingInkling2ExpertBias;
+        const routing = try arch_moe.biasRouting(self, logits, bias);
+        defer _ = mlx.mlx_array_free(routing.inds);
+        defer _ = mlx.mlx_array_free(routing.norm_scores);
+        defer if (routing.gate_logit.ctx != null) {
+            _ = mlx.mlx_array_free(routing.gate_logit);
+        };
+        const expert_x = try reshape(s, normed, &[_]c_int{ 1, rows, dim });
+        defer _ = mlx.mlx_array_free(expert_x);
+        // verify_rows is the resident path's: no routing override reaches this forward
+        // (trunk's moeMLP2WithRouter passes `skip_shared and router_override != null`).
+        const ffn = try sushi_exl3.moeSitu(s, expert_x, mw.routedBank(), routing.inds, routing.norm_scores, self.config.expertDecode(), false, c.gate_softcap, c.up_softcap);
+        defer _ = mlx.mlx_array_free(ffn);
+        const ffn2 = try reshape(s, ffn, &[_]c_int{ rows, dim });
+        defer _ = mlx.mlx_array_free(ffn2);
+        var hffn = try histSlice(s, base, v, hrows, 2 * kvch + dim, 2 * kvch + 2 * dim);
+        defer _ = mlx.mlx_array_free(hffn);
+        const ffn_out = try ink.convolve(s, &l.mlp_sconv, &hffn, ffn2, null, kvh, hd);
+        defer _ = mlx.mlx_array_free(ffn_out);
+
+        // ── entry-window writeback: the four convolved channels' next history rows — k, v,
+        //    attn-post and now ffn-post — replacing the entry's stored window ──
+        var win = try concat(s, &[_]mlx.mlx_array{ hk, hv, hap, hffn }, 1);
+        errdefer _ = mlx.mlx_array_free(win);
+        if (entries[v].conv_state.ctx != null) _ = mlx.mlx_array_free(entries[v].conv_state);
+        entries[v].conv_state = win;
+        entries[v].initialized = true;
+        win = .{ .ctx = null };
+
+        cur = try add(s, ffn_inp, ffn_out);
     }
 
     // ── final mix (step 5, reference inkling2.cpp:489): the output query mixes the block

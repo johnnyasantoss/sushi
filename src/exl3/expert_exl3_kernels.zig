@@ -1691,6 +1691,32 @@ pub fn downGemvFusedMid(
     in_dim: c_int,
     out_dim: c_int,
     nslots: c_int,
+    situ: ?Situ,
+) !mlx.mlx_array {
+    const ins = [_][*:0]const u8{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = if (situ) |c|
+        try situFusedKernel(c)
+    else
+        try kernel_src.codebookKernel(&down_fused_kernel, "sushi_exl3_k4_down_fused", &ins, &outs, DOWN_FUSED_SOURCE);
+    return downFusedApply(s, ig, iu, trellis, svhg, svhu, suhd, slots, in_dim, out_dim, nslots, kernel);
+}
+
+/// The fused mid+down's config and one launch, whichever kernel the activation selected: the same
+/// `down_fused_cfgs` row either way (its key is the geometry, not the source).
+fn downFusedApply(
+    s: mlx.mlx_stream,
+    ig: mlx.mlx_array,
+    iu: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    svhg: mlx.mlx_array,
+    svhu: mlx.mlx_array,
+    suhd: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    in_dim: c_int,
+    out_dim: c_int,
+    nslots: c_int,
+    kernel: mlx.mlx_fast_metal_kernel,
 ) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
     const rate = try packedRate(tsh[tsh.len - 1]);
@@ -2115,7 +2141,7 @@ pub fn moeSwigluFused(
     scores: mlx.mlx_array,
     out_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
-    return moeSwigluFusedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, null, null);
+    return moeSwigluFusedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, null, null, null);
 }
 
 pub fn decodeGroupFor(prepared: bool, hidden: c_int, inter: c_int, rows: c_int, nslots: c_int) c_int {
@@ -2152,6 +2178,7 @@ pub fn moeSwigluFusedWithShared(
     out_dtype: mlx.mlx_dtype,
     shared: ?mlx.mlx_array,
     shared_gate: ?mlx.mlx_array,
+    situ: ?Situ,
 ) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const ssh = mlx.getShape(slots);
@@ -2184,13 +2211,13 @@ pub fn moeSwigluFusedWithShared(
         try dumpAbsMax(s, inners[1], "iu");
     }
     const down_inner = if (prepared) blk: {
-        const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group);
+        const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group, situ);
         if (!prepared_mid_engaged) {
             prepared_mid_engaged = true;
             log.info("[exl3-decode] prepared mid engaged dtype=bfloat16 middle=f16 after down-input Hadamard\n", .{});
         }
         break :blk y;
-    } else try downGemvFusedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots);
+    } else try downGemvFusedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, situ);
     defer _ = mlx.mlx_array_free(down_inner);
     try stageEval(down_inner, "down_gemv");
     // The SwiGLU product and the down inner plane are the f16 stores that can
@@ -2308,6 +2335,7 @@ pub fn moePrefill(
     scores: mlx.mlx_array,
     topk: c_int,
     window_meta: ?bool,
+    situ: ?Situ,
 ) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const rows = xsh[0];
@@ -2789,7 +2817,7 @@ pub fn moeFixture(alloc: std.mem.Allocator, c: MoeCase) !MoeFixture {
 
 pub fn moePrefillArm(s: mlx.mlx_stream, f: *const MoeFixture, topk: usize) !mlx.mlx_array {
     const a = f.arrays;
-    return moePrefill(s, a[8], a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], @intCast(topk), f.window_meta);
+    return moePrefill(s, a[8], a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], @intCast(topk), f.window_meta, null);
 }
 
 pub fn evalF16(s: mlx.mlx_stream, a: mlx.mlx_array, out: *mlx.mlx_array) ![*c]const f16 {
@@ -2987,7 +3015,17 @@ var prepared_mid_engaged: bool = false;
 
 pub var grouped_engaged: bool = false;
 
-fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int) !mlx.mlx_array {
+fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int, situ: ?Situ) !mlx.mlx_array {
+    const kernel = if (situ) |c|
+        try situDecodeMidKernel(c)
+    else
+        try getNamedKernel(&decode_mid_kernel, "sushi_exl3_decode_mid", &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, DECODE_MID_SOURCE, "");
+    return decodeMidApply(s, ig, iu, svhg, svhu, suhd, slots, dim, nslots, nsplit, kernel);
+}
+
+/// The decode mid's config and one launch, whichever kernel the activation selected: the same
+/// `decode_mid_cfgs` row either way (its key is the geometry, not the source).
+fn decodeMidApply(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int, kernel: mlx.mlx_fast_metal_kernel) !mlx.mlx_array {
     const key = DecodeMidKey{ .dim = dim, .nslots = nslots, .nsplit = nsplit };
     const cfg = decode_mid_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -3009,9 +3047,9 @@ fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svh
     return middle;
 }
 
-fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, trellis: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, group_ask: c_int) !mlx.mlx_array {
+fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, trellis: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, group_ask: c_int, situ: ?Situ) !mlx.mlx_array {
     const nsplit: c_int = @intCast(pairSplitCountFor(out_dim));
-    const middle = try prepareDecodeMid(s, ig, iu, svhg, svhu, suhd, slots, in_dim, nslots, nsplit);
+    const middle = try prepareDecodeMid(s, ig, iu, svhg, svhu, suhd, slots, in_dim, nslots, nsplit, situ);
     defer _ = mlx.mlx_array_free(middle);
     const tsh = mlx.getShape(trellis);
     const rate = try packedRate(tsh[tsh.len - 1]);
