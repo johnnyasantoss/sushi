@@ -1629,6 +1629,18 @@ fn handleAnthropicStreaming(
                     try think_buf.appendSlice(allocator, remaining);
                     allocator.free(remaining);
                     skipped_think_open = true;
+                } else if (std.mem.startsWith(u8, think_buf.items, think_tags.INKLING_THINKING_TAG)) {
+                    // Inkling's model opens its own block (mlx-serve #1298): the
+                    // latch seeded the tag — strip it from the reasoning; the
+                    // close arm splits at <|end_message|>.
+                    think_close_tag = think_tags.INKLING_END_TAG;
+                    var skip: usize = think_tags.INKLING_THINKING_TAG.len;
+                    while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
+                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
+                    think_buf.clearAndFree(allocator);
+                    try think_buf.appendSlice(allocator, remaining);
+                    allocator.free(remaining);
+                    skipped_think_open = true;
                 } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                     // Partial prefix of `<|channel>thought` — wait for more tokens.
                 } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(think_buf.items)) {
@@ -1667,6 +1679,14 @@ fn handleAnthropicStreaming(
                 if (std.mem.startsWith(u8, content_after, "<|channel>\n")) content_after = content_after[11..];
                 if (std.mem.startsWith(u8, content_after, "<|channel>")) content_after = content_after[10..];
                 content_after = std.mem.trimStart(u8, content_after, "\n ");
+                if (m.is_inkling) {
+                    // The content after the thought's end runs to the message's
+                    // own end; a leading text tag is structure (mlx-serve's
+                    // splitInklingChannels).
+                    if (std.mem.startsWith(u8, content_after, think_tags.INKLING_TEXT_TAG)) content_after = content_after[think_tags.INKLING_TEXT_TAG.len..];
+                    if (std.mem.indexOf(u8, content_after, think_tags.INKLING_END_TAG)) |em| content_after = content_after[0..em];
+                    content_after = std.mem.trimStart(u8, content_after, "\n ");
+                }
                 if (content_after.len > 0) switch (try content.deliver(allocator, content_after)) {
                     .send => |bytes| try emitAnthropicText(allocator, stream, block_index, &text_block_open, bytes),
                     else => {},
