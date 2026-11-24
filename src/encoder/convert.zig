@@ -654,7 +654,7 @@ pub fn convertQwenLayer(
         .mtp = mtp,
         .geom = geom,
         .policy = policy,
-        .prefix = if (mtp) shard.mtp_prefix else shard.trunk_prefix,
+        .prefix = if (mtp) shard.mtp_prefix else shard.prefixFor(policy.arch),
         .stats = &stats,
         .pool = prep_pool,
         .decoded = decoded,

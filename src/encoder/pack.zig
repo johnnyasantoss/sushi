@@ -123,6 +123,23 @@ pub fn qwenServedName(buf: []u8, key: []const u8) ![]const u8 {
     return error.UnknownSourceTensor;
 }
 
+/// Inkling-2's served names ARE the checkpoint's names — the pack keeps `model.llm.*`
+/// and `model.visual.*` identity and refuses anything else.
+pub fn inkling2ServedName(buf: []u8, key: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, key, "model.llm.") or std.mem.startsWith(u8, key, "model.visual.")) {
+        return std.fmt.bufPrint(buf, "{s}", .{key});
+    }
+    return error.UnknownSourceTensor;
+}
+
+/// The rename a trunk tensor gets on the way into the pack, by arch.
+pub fn servedName(arch: source.Arch, buf: []u8, key: []const u8) ![]const u8 {
+    return switch (arch) {
+        .inkling2 => inkling2ServedName(buf, key),
+        else => qwenServedName(buf, key),
+    };
+}
+
 fn sortedKeys(allocator: std.mem.Allocator, src: *const source.SafetensorsSource) ![][]const u8 {
     var keys = std.ArrayList([]const u8).empty;
     errdefer keys.deinit(allocator);
@@ -183,6 +200,7 @@ pub fn writeQwenTrunk(
     trunk_bits: u32,
     trunk_group: u32,
     perms: []const ?[]const u32,
+    arch: source.Arch,
 ) !Trunk {
     var trunk = Trunk{ .allocator = allocator };
     errdefer trunk.deinit();
@@ -203,9 +221,9 @@ pub fn writeQwenTrunk(
     for (keys) |key| {
         if (qwenIsExpertOrNgram(key)) continue;
         var name_buf: [256]u8 = undefined;
-        const served = try qwenServedName(&name_buf, key);
+        const served = try servedName(arch, &name_buf, key);
         const loc = src.tensors.get(key).?;
-        const action = source.trunkSpecForTensor(.qwen4_exp, key, loc.dtype, loc.shape, trunk_bits, trunk_group);
+        const action = source.trunkSpecForTensor(arch, key, loc.dtype, loc.shape, trunk_bits, trunk_group);
         const nbytes = loc.end - loc.start;
         const raw = try allocator.alloc(u8, nbytes);
         defer allocator.free(raw);
@@ -448,7 +466,14 @@ pub fn buildConfig(
         try quant.put(a, try a.dupe(u8, o.base), .{ .object = entry });
     }
     try root.put(a, "quantization", .{ .object = quant });
-    try root.put(a, "quantization_config", .{ .object = quant });
+    const inkling2_source = if (root.get("model_type")) |mt| mt == .string and std.mem.eql(u8, mt.string, "inkling2_loop") else false;
+    if (inkling2_source) {
+        // Inkling-2's parse accepts a `quantization_config` object only when it is the pack's
+        // own EXL3 stamp; the encoder's {group_size,bits,mode} (and a source checkpoint's
+        // modelopt NVFP4 declaration) would be refused outright — the trunk scheme lives
+        // under `quantization` alone for this arch.
+        _ = root.orderedRemove("quantization_config");
+    } else try root.put(a, "quantization_config", .{ .object = quant });
 
     if (ngram) |n| {
         var table = std.json.ObjectMap.empty;
@@ -577,7 +602,7 @@ pub const fixture = struct {
         return out;
     }
 
-    pub const Spec = struct { name: []const u8, dtype: []const u8, shape: []const usize };
+    pub const Spec = struct { name: []const u8, dtype: []const u8, shape: []const usize, payload: ?[]const u8 = null };
 
     pub fn write(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, specs: []const Spec) !void {
         var b = ShardBuilder.init(allocator);
@@ -585,12 +610,12 @@ pub const fixture = struct {
         for (specs, 0..) |spec, i| {
             var n: usize = 1;
             for (spec.shape) |d| n *= d;
-            const bytes = if (std.mem.eql(u8, spec.dtype, "BF16")) try bf16Bytes(allocator, n, 1, 100 + i) else blk: {
+            const bytes = if (spec.payload) |p| p else if (std.mem.eql(u8, spec.dtype, "BF16")) try bf16Bytes(allocator, n, 1, 100 + i) else blk: {
                 const buf = try allocator.alloc(u8, n * 4);
                 @memset(buf, 0);
                 break :blk buf;
             };
-            defer allocator.free(bytes);
+            defer if (spec.payload == null) allocator.free(bytes);
             try b.add(spec.name, spec.dtype, spec.shape, bytes);
         }
         try b.flush(io, dir, "model.safetensors", &.{});
@@ -620,7 +645,7 @@ test "pack: the Qwen trunk is renamed, affine-quantized by rule, and the experts
 
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
-    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, 8, 64, &.{});
+    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, 8, 64, &.{}, .qwen4_exp);
     defer trunk.deinit();
     try t.expectEqual(@as(usize, 1), trunk.shard_files);
 
@@ -680,7 +705,7 @@ test "pack: the Qwen trunk stores norm weights as one plus the source, conv kern
     defer src.deinit();
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
-    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, 8, 64, &.{});
+    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, 8, 64, &.{}, .qwen4_exp);
     defer trunk.deinit();
 
     const raw = try out_dir.dir.readFileAlloc(io, "model-trunk-00000.safetensors", t.allocator, .limited(1 << 24));

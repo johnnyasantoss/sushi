@@ -2,11 +2,23 @@ const std = @import("std");
 const api = @import("sushi_exl3");
 const format = api.format;
 const encode = @import("encode.zig");
+const source = @import("source.zig");
 const st = @import("safetensors.zig");
 const quantize = @import("quantize.zig");
 
 pub const trunk_prefix = "language_model.model";
 pub const mtp_prefix = "language_model.mtp";
+/// Inkling-2 converts and serves under the checkpoint's own names: its layer shards carry
+/// `model.llm.layers.{d}.mlp.switch_mlp.*`, identity with the source.
+pub const inkling2_prefix = "model.llm";
+
+/// The prefix an arch's layer shards (and pack layer keys) carry.
+pub fn prefixFor(arch: source.Arch) []const u8 {
+    return switch (arch) {
+        .inkling2 => inkling2_prefix,
+        else => trunk_prefix,
+    };
+}
 
 pub const Bank = struct {
     experts: usize,
@@ -113,7 +125,7 @@ fn writeFileChunked(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, bytes: []
 }
 
 fn prefixOk(prefix: []const u8) bool {
-    if (!std.mem.eql(u8, prefix, trunk_prefix) and !std.mem.eql(u8, prefix, mtp_prefix)) return false;
+    if (!std.mem.eql(u8, prefix, trunk_prefix) and !std.mem.eql(u8, prefix, mtp_prefix) and !std.mem.eql(u8, prefix, inkling2_prefix)) return false;
     for (prefix) |c| if (!nameChar(c)) return false;
     return true;
 }
