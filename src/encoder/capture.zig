@@ -10,6 +10,7 @@ const driver = @import("driver.zig");
 const hessians = @import("hessians.zig");
 const layer_stage = @import("layer_stage.zig");
 const pack = @import("pack.zig");
+const shard = @import("shard.zig");
 const source = @import("source.zig");
 const stages_mod = @import("stages.zig");
 const trunk_mod = @import("trunk.zig");
@@ -348,7 +349,7 @@ pub const Capture = struct {
         var map = try layer_stage.PackMap.scan(self.allocator, self.io, info.pack_dir);
         defer map.deinit();
         try layer_stage.writeGlobals(self.allocator, self.io, &map, self.scratch);
-        try layer_stage.writePlaceholderExperts(self.allocator, self.io, self.scratch, info.geom, info.rate, info.dec);
+        try layer_stage.writePlaceholderExperts(self.allocator, self.io, self.scratch, shard.prefixFor(info.arch), info.geom, info.rate, info.dec);
         if (self.batches.len == 0) {
             // The re-rounded trunk batches windows as its reference does; the other trunks keep one window per forward.
             self.batches = try trunk_mod.batchPlan(self.allocator, self.windows.starts, if (info.trunk_gptq or info.trunk_stq != null) trunk_mod.batch_tokens else 0);
