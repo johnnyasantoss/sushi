@@ -595,7 +595,7 @@ pub const Tower = struct {
         const fshape = [_]c_int{ rows, hidden };
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, ctt, &fshape, 3, self.s));
+        try mlx.check(mlx.mlx_reshape(&flat, ctt, &fshape, 2, self.s));
         return self.denseLinear(flat, blk.o_w, blk.o_b);
     }
 
