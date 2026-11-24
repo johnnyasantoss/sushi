@@ -326,7 +326,7 @@ pub fn relAttention(
     defer _ = mlx.mlx_array_free(kt);
     try mlx.check(mlx.mlx_transpose_axes(&kt, k_ext, &[_]c_int{ 0, 2, 1 }, 3, s));
     var scores = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(scores);
+    defer _ = mlx.mlx_array_free(scores);
     try mlx.check(mlx.mlx_matmul(&scores, q, kt, s)); // (H,3S,n+1) f32
 
     // Integer row/column index arithmetic builds the clamped distance once for every head.

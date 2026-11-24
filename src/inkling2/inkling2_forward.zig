@@ -899,7 +899,7 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         if (ctx.capture_hidden) |target| {
             const fsh = mlx.getShape(feats);
             var last = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(last);
+            defer _ = mlx.mlx_array_free(last);
             const st3 = [_]c_int{ 0, rows - 1, 0 };
             const sp3 = [_]c_int{ 1, rows, fsh[2] };
             const ss3 = [_]c_int{ 1, 1, 1 };
