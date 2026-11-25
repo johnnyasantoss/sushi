@@ -948,6 +948,9 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         (if (v == .string) v.string else "")
     else
         "";
+    if (meta.moe_intermediate_size == 0 and
+        (std.mem.eql(u8, mt, "inkling2_loop") or std.mem.eql(u8, mt, "inkling2_loop_text")))
+        meta.moe_intermediate_size = cfgU32(root, text_cfg, "intermediate_size");
     if (mt.len <= meta.model_type_buf.len) {
         @memcpy(meta.model_type_buf[0..mt.len], mt);
         meta.model_type_len = @intCast(mt.len);
@@ -1702,6 +1705,16 @@ test "parseStubMeta extracts dims/ctx/quant/MoE + chat/vision capabilities" {
         try testing.expect(!m.has_chat);
         try testing.expectEqual(@as(u32, 0), m.quant_bits);
         try testing.expectEqual(@as(u32, 32768), m.max_position_embeddings);
+    }
+    // Inkling-2 names its routed expert width `intermediate_size`; the loaded
+    // parser maps that field to `moe_intermediate_size` before settings-fit
+    // checks decide whether SSD expert streaming is available.
+    {
+        const m = parseStubMeta(a, @embedFile("fixtures/model-configs/inkling2_loop.json"), true);
+        try testing.expect(m.found and m.is_moe and m.has_vision);
+        try testing.expectEqual(@as(u32, 128), m.num_experts);
+        try testing.expectEqual(@as(u32, 8), m.num_experts_per_tok);
+        try testing.expectEqual(@as(u32, 1152), m.moe_intermediate_size);
     }
     // Vision: vision_config on a non-_text arch → has_vision.
     {
