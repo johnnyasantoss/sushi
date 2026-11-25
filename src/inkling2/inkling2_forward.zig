@@ -96,7 +96,6 @@ fn zeros(s: mlx.mlx_stream, shape: []const c_int) !mlx.mlx_array {
     try mlx.check(mlx.mlx_zeros(&out, shape.ptr, shape.len, .float32, s));
     return out;
 }
-
 fn concat(s: mlx.mlx_stream, parts: []const mlx.mlx_array, axis: c_int) !mlx.mlx_array {
     const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
     defer _ = mlx.mlx_vector_array_free(vec);
@@ -204,22 +203,26 @@ fn mix(
     return try transpose(s, out_t, &[_]c_int{ 1, 0, 2 });
 }
 
-/// The loop message controller (reference inkling2.cpp:228-237): `h = D·rms([cur; message])`
-/// over the joined `(S, 2·dim)` stream, then `out = (1 − tanh(F·h))·cur + tanh(G·h)·message`.
+/// The loop message controller (reference inkling2.cpp:228-237): `h = D·[rms(cur); rms(message)]`
+/// — each half gamma-less RMS'd on its OWN `dim` before the join (the reference concats on a
+/// fresh axis, so `ggml_rms_norm` runs over `ne[0] = n_embd` per half; a joint norm over
+/// `2·dim` would scale the halves against each other) — then
+/// `out = (1 − tanh(F·h))·cur + tanh(G·h)·message`.
 fn control(
     self: *Trunk,
     s: mlx.mlx_stream,
     cur: mlx.mlx_array,
     message: mlx.mlx_array, // (S, dim) f32
     m: *const inkling2_state.State.CtrlModule,
-    ones_join: mlx.mlx_array, // (2·dim,) all-ones for the gamma-less join norm
-    ones_dim: mlx.mlx_array, // (dim,) all-ones: the (1 − forget) subtractand
+    ones_dim: mlx.mlx_array, // (dim,) all-ones: the gamma-less half norm and the (1 − forget) subtractand
 ) !mlx.mlx_array {
-    const joined = try concat(s, &[_]mlx.mlx_array{ cur, message }, 1);
+    const cur_n = try self.rmsNorm(cur, ones_dim);
+    defer _ = mlx.mlx_array_free(cur_n);
+    const msg_n = try self.rmsNorm(message, ones_dim);
+    defer _ = mlx.mlx_array_free(msg_n);
+    const joined = try concat(s, &[_]mlx.mlx_array{ cur_n, msg_n }, 1);
     defer _ = mlx.mlx_array_free(joined);
-    const h0 = try self.rmsNorm(joined, ones_join);
-    defer _ = mlx.mlx_array_free(h0);
-    const h1 = try matmul(s, h0, m.down);
+    const h1 = try matmul(s, joined, m.down);
     defer _ = mlx.mlx_array_free(h1);
     const gain_w = try matmul(s, h1, m.gain);
     defer _ = mlx.mlx_array_free(gain_w);
@@ -258,6 +261,71 @@ fn histSlice(s: mlx.mlx_stream, base: mlx.mlx_array, v: usize, rows: c_int, c0: 
         try mlx.check(mlx.mlx_slice(&out, base, &[_]c_int{ 0, c0 }, 2, &[_]c_int{ rows, c1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
     }
     return out;
+}
+
+// ── split verify (see the branch in `forwardInkling2With`) ──
+// A marked verify block runs one row per pass; the capture arm then appends each
+// row's window inputs onto the same `[1, (K-1)+T, C]` rollback contract, so the
+// slice at `1 + accepted` still names the window after the accepted row — built
+// from rows=1 ticks, exactly the values the serial decode would hold.
+threadlocal var split_active: bool = false;
+threadlocal var split_row: usize = 0;
+
+/// Runs a `[1, T]` verify block as T sequential `[1, 1]` decode ticks and
+/// re-assembles their capped logits (`[1, T, V]`) and tap rows (`[1, T, 4*dim]`).
+/// Every row's arithmetic is bit-identical to the serial tick it verifies
+/// against (the property the two runs' shared rows=1 forwards already show),
+/// so the greedy gate decides on the same logits serial would sample and a
+/// rejected round's restored state is serial's own.
+fn splitVerifyRows(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, rows: c_int) anyerror!mlx.mlx_array {
+    const s = self.s;
+    split_active = true;
+    defer split_active = false;
+    const saved_all = ctx.capture_hidden_all;
+    defer ctx.capture_hidden_all = saved_all;
+    // `capture_hidden` (the last row's taps) needs no redirect: each row pass
+    // overwrites the caller's handle, so the final value is the last row's —
+    // the multi-row contract. `capture_hidden_all` must hold EVERY row's taps,
+    // so rows write a temp the parent joins.
+    var row_all: mlx.mlx_array = .{ .ctx = null };
+    defer {
+        if (row_all.ctx != null) _ = mlx.mlx_array_free(row_all);
+    }
+    if (saved_all != null) row_all = mlx.mlx_array_new();
+
+    var logits_parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (logits_parts.items) |a| _ = mlx.mlx_array_free(a);
+        logits_parts.deinit(self.allocator);
+    }
+    var tap_parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (tap_parts.items) |a| _ = mlx.mlx_array_free(a);
+        tap_parts.deinit(self.allocator);
+    }
+
+    for (0..@as(usize, @intCast(rows))) |j| {
+        split_row = j;
+        var row_ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row_ids);
+        const j_c: c_int = @intCast(j);
+        const start = [_]c_int{ 0, j_c };
+        const stop = [_]c_int{ 1, j_c + 1 };
+        const stride = [_]c_int{ 1, 1 };
+        try mlx.check(mlx.mlx_slice(&row_ids, token_ids, &start, 2, &stop, 2, &stride, 2, s));
+        if (saved_all != null) ctx.capture_hidden_all = &row_all;
+        const lg = try forwardInkling2With(self, ctx, row_ids);
+        try logits_parts.append(self.allocator, lg);
+        if (saved_all != null and row_all.ctx != null) try tap_parts.append(self.allocator, try ownRef(row_all));
+    }
+    if (saved_all) |target| {
+        if (tap_parts.items.len > 0) {
+            const all = try concat(s, tap_parts.items, 1);
+            defer _ = mlx.mlx_array_free(all);
+            try mlx.check(mlx.mlx_array_set(target, all));
+        }
+    }
+    return try concat(s, logits_parts.items, 1);
 }
 
 pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
@@ -302,6 +370,14 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     if (ctx.batch_slots != null) return error.UnimplementedInkling2BatchedDecode;
     const offset: usize = ctx.moe_seq_offset.*;
     const rows: c_int = @intCast(mlx.getShape(token_ids)[1]);
+    // A marked spec-verify block runs its rows as sequential rows=1 decode ticks:
+    // one wide forward's GEMM shapes round differently than the serial decode the
+    // gate compares against (measured: `last_out` row0 off by 0.113 on a
+    // bit-equal state at off27), and those roundings both flip greedy argmaxes
+    // at near-ties and drift the f32 conv windows the rollback restores.
+    if (ctx.arch_ctx.inkling2.verify_rows and rows > 1) {
+        return splitVerifyRows(self, ctx, token_ids, rows);
+    }
     const fresh = offset == 0;
     const off_c: c_int = @intCast(offset);
 
@@ -379,10 +455,7 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
     // either one) and the mix softmax's 1/sqrt(dim) kq_scale.
     var ones_dim = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ones_dim);
-    try mlx.check(mlx.mlx_ones(&ones_dim, &[_]c_int{dim}, 1, .float32, s));
-    var ones_join = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ones_join);
-    try mlx.check(mlx.mlx_ones(&ones_join, &[_]c_int{2 * dim}, 1, .float32, s));
+    try mlx.check(mlx.mlx_ones(&ones_dim, &[_]c_int{ dim }, 1, .float32, s));
     const kq_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
     const inv_sqrt = mlx.mlx_array_new_data(&kq_scale, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(inv_sqrt);
@@ -488,7 +561,7 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
                     1 => &l.ctrl.k,
                     else => &l.ctrl.v,
                 };
-                const ctl = try control(self, s, inputs[j], messages[j].?, cm, ones_join, ones_dim);
+                const ctl = try control(self, s, inputs[j], messages[j].?, cm, ones_dim);
                 if (inputs_owned[j]) _ = mlx.mlx_array_free(inputs[j]);
                 inputs[j] = ctl;
                 inputs_owned[j] = true;
@@ -746,7 +819,7 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         }
         if (messages[3]) |msg| {
             // pass>=2 core visits only (reference :461-464); the mix stands without one.
-            stream = try control(self, s, mixed_r, msg, &l.ctrl.mlp, ones_join, ones_dim);
+            stream = try control(self, s, mixed_r, msg, &l.ctrl.mlp, ones_dim);
             stream_owned = true;
         }
         const mlp_bf = try toBf16(s, stream);
@@ -805,12 +878,26 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
             defer _ = mlx.mlx_array_free(ffn2_32);
             const chunk4 = try concat(s, &[_]mlx.mlx_array{ k, v0, o1, ffn2_32 }, 1); // (T, 6656)
             defer _ = mlx.mlx_array_free(chunk4);
-            const combined = try concat(s, &[_]mlx.mlx_array{ entries[v].conv_state, chunk4 }, 0); // (K-1+T, 6656)
-            defer _ = mlx.mlx_array_free(combined);
-            const cap_shape = [_]c_int{ 1, hrows + rows, 2 * kvch + 2 * dim };
-            const cap = try reshape(s, combined, &cap_shape);
-            if (entries[v].spec_conv_input.ctx != null) _ = mlx.mlx_array_free(entries[v].spec_conv_input);
-            entries[v].spec_conv_input = cap;
+            if (split_active and split_row > 0 and entries[v].spec_conv_input.ctx != null) {
+                // A split verify's later rows continue the accumulated capture:
+                // [pre-verify window | row0 … row{split_row}], keeping the
+                // `[1, (K-1)+T, C]` contract the rollback slice at
+                // `1 + accepted` reads (rows=1 tick inputs — serial's own values).
+                const prev = entries[v].spec_conv_input;
+                const psh = mlx.getShape(prev);
+                const c2 = try reshape(s, chunk4, &[_]c_int{ 1, rows, psh[2] });
+                defer _ = mlx.mlx_array_free(c2);
+                const joined = try concat(s, &[_]mlx.mlx_array{ prev, c2 }, 1);
+                _ = mlx.mlx_array_free(prev);
+                entries[v].spec_conv_input = joined;
+            } else {
+                const combined = try concat(s, &[_]mlx.mlx_array{ entries[v].conv_state, chunk4 }, 0); // (K-1+T, 6656)
+                defer _ = mlx.mlx_array_free(combined);
+                const cap_shape = [_]c_int{ 1, hrows + rows, 2 * kvch + 2 * dim };
+                const cap = try reshape(s, combined, &cap_shape);
+                if (entries[v].spec_conv_input.ctx != null) _ = mlx.mlx_array_free(entries[v].spec_conv_input);
+                entries[v].spec_conv_input = cap;
+            }
         }
 
         // ── entry-window writeback: the four convolved channels' next history rows — k, v,
@@ -834,9 +921,12 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
             }
         }
 
-        // Tap stash: the after-visit stream at visits 5/23/41 (see `mtp_taps` above).
+        // Tap stash: the stream ENTERING visits 5/23/41 — the reference's AttnRes
+        // partial (vLLM reads the taps one visit earlier than the after-visit
+        // reading; see `mtp_taps` above). Taps feed the drafter only: the gate is
+        // rows=1-exact, so this cannot move byte-equality.
         if (mtp_taps) |ids| {
-            for (0..3) |ti| if (v == ids[ti]) {
+            for (0..3) |ti| if (v + 1 == ids[ti]) {
                 if (tap_rows[ti]) |old| _ = mlx.mlx_array_free(old);
                 tap_rows[ti] = null;
                 var r = mlx.mlx_array_new();
