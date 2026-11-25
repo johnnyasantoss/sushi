@@ -266,8 +266,12 @@ pub fn logScaleTau(s: mlx.mlx_stream, x: mlx.mlx_array, offset: i64, rows: c_int
 /// d(r,i) = r + n − S − i (the reference's q_pos − kv_pos; the view holds the last n tokens and the
 /// query row r sits at token offset + r with n = offset + S). The table carries extent+1 columns:
 /// the last is the out-of-range slot the reference zero-pads (already carrying the sink logit the
-/// engine folded in). Logits are (qk + bias)/sqrt(head_dim) before the mask — the reference scales
-/// the softmax input after the bias add (its soft_max kernel does scale*(qk+kq_b)+mask). Column n
+/// engine folded in). Logits are qk/sqrt(head_dim) + bias — the reference's flash/soft_max applies
+/// the scale to qk ONLY and adds the kq_b bias (and the zero-logit sink) unscaled; an earlier
+/// version of this comment claimed `(qk + bias)/sqrt(head_dim)` "because the reference scales
+/// after the bias add", which misled a line-by-line audit into passing the wrong form — the
+/// garbage-output bug of 2026-11-24. Verify ORDER against a running reference, never against
+/// comments. Column n
 /// is always kept; real columns are kept when causal (i <= r + n − S) AND, on a local visit, inside
 /// the band d < window (i >= r + n − S − window + 1).
 pub fn relAttention(
@@ -380,14 +384,18 @@ pub fn relAttention(
     var bias0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bias0);
     try mlx.check(mlx.mlx_where(&bias0, ext_e, zero_f, bias, s)); // the sink column reads logit 0
-    const sc0 = try add(s, scores, bias0);
-    defer _ = mlx.mlx_array_free(sc0);
-    // The reference scales the softmax input AFTER the bias add: its soft_max kernel computes
-    // scale*(qk + kq_b) + mask with scale = 1/sqrt(head_dim).
+    // The reference scales only the qk product — its soft_max/flash kernel computes
+    // scale*qk + kq_b + mask with scale = 1/sqrt(head_dim). Dividing the sum instead
+    // dilutes the relative-position bias by sqrt(head_dim) and pins the attention.
     const inv_sqrt_d = try util.f32Scalar(1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))));
     defer _ = mlx.mlx_array_free(inv_sqrt_d);
-    const sc = try mul(s, sc0, inv_sqrt_d);
+    var sc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sc);
+    {
+        const scaled_qk = try mul(s, scores, inv_sqrt_d);
+        defer _ = mlx.mlx_array_free(scaled_qk);
+        try mlx.check(mlx.mlx_add(&sc, scaled_qk, bias0, s));
+    }
 
     const ns = mlx.mlx_array_new_int(n - rows);
     defer _ = mlx.mlx_array_free(ns);
@@ -711,10 +719,11 @@ test "relAttention folds the clamped table into softmax with a zero-logit sink c
 
     // Naive f32 reference on the same host numbers: scores over the tail view + sink column,
     // bias = table[h][x][clamp(t+n−S−i, 0, ext)] (the padded slot ext rides the table) for real
-    // columns, 0 at the column n; the whole logit (qk + bias) is scaled by 1/sqrt(D) before the
-    // mask — the reference soft_max does scale*(qk+kq_b); keep = causal (i <= t+n−S) AND band
-    // (i >= t+n−S−win+1, i.e. d < win) OR the sink column; softmax −max stable; fold onto the
-    // view's V rows (the sink column's value row is zero).
+    // columns, 0 at the column n; only the qk product is scaled by 1/sqrt(D) — the reference
+    // soft_max/flash kernel computes scale*qk + kq_b + mask, so the bias enters unscaled (the
+    // (qk + bias)*scale form dilutes the bias by sqrt(D) and pins the attention); keep = causal
+    // (i <= t+n−S) AND band (i >= t+n−S−win+1, i.e. d < win) OR the sink column; softmax −max
+    // stable; fold onto the view's V rows (the sink column's value row is zero).
     const want = struct {
         fn value(qref: []const f32, tref: []const f32, kref: []const f32, vref: []const f32, xext: usize, xrows3: usize) [H * 12 * D]f32 {
             var out: [H * 12 * D]f32 = undefined;
@@ -728,9 +737,9 @@ test "relAttention folds the clamped table into softmax with a zero-logit sink c
                         const idx: usize = @intCast(@min(@max(r, 0), @as(i64, @intCast(xext - 1))));
                         var sc: f32 = 0;
                         for (0..@intCast(D)) |d| sc += qref[(h * xrows3 + x) * D + d] * kref[i * D + d];
-                        scores[i] = (sc + tref[(h * xrows3 + x) * xext + idx]) * isd;
+                        scores[i] = sc * isd + tref[(h * xrows3 + x) * xext + idx];
                     }
-                    scores[n] = 0; // (qk 0 + bias 0) * isd
+                    scores[n] = 0; // the sink column: qk 0, bias forced to 0
                     var keep: [n + 1]bool = undefined;
                     for (0..@intCast(n)) |i| {
                         const ii: i64 = @intCast(i);

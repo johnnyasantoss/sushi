@@ -202,10 +202,21 @@ pub const State = struct {
 pub const Ctx = struct {
     /// The stream entering the captured layer, in place of the embedding (layer-at-a-time capture).
     stream_in: ?mlx.mlx_array = null,
+    /// A spec verify: its rows run as sequential rows=1 decode ticks
+    /// (`splitVerifyRows` in the forward), so every gate row — and the windows/KV
+    /// the next round reads — keeps the serial decode tick's arithmetic. One wide
+    /// forward's GEMM shapes round differently than the serial tick and flip greedy
+    /// argmaxes at near-ties.
+    verify_rows: bool = false,
 
     pub fn setLayerCapture(self: *Ctx, input: ?mlx.mlx_array, skip_ple: bool) void {
         _ = skip_ple; // inkling2 has no PLE
         self.stream_in = input;
+    }
+
+    /// Marks the forward a speculative verify block (`on`) or not.
+    pub fn setVerifyRows(self: *Ctx, on: bool) void {
+        self.verify_rows = on;
     }
 };
 

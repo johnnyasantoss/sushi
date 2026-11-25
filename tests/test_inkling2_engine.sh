@@ -43,7 +43,9 @@ PORT="$SUSHI_PORT"
 # ── 1. load ──
 grep -q "\[inkling2\] trunk bound" "$LOG" && ok "trunk bound" || no "trunk bound line missing"
 grep -q "\[inkling2\] MTP head bound" "$LOG" && ok "MTP head bound" || no "MTP head bound line missing"
-grep -q "MTP: forced ON" "$LOG" && ok "MTP forced on" || no "MTP forced on line missing"
+# The planner starts whether MTP came from --mtp or model-settings.json (the pinned
+# pack's file carries mtp:true), so assert its own line, not the flag's.
+grep -q "\[mtp\] depth range" "$LOG" && ok "mtp planner active" || no "mtp planner line missing"
 grep -q "\[inkling2\] MTP head warmed" "$LOG" && ok "head warmed two draft rounds" || no "head warm line missing"
 
 # ── the reply, reasoning and content joined by \x01 ──
