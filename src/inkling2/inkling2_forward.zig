@@ -855,9 +855,20 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         }
         const expert_x = try reshape(s, normed, &[_]c_int{ 1, rows, dim });
         defer _ = mlx.mlx_array_free(expert_x);
-        // verify_rows is the resident path's: no routing override reaches this forward
-        // (trunk's moeMLP2WithRouter passes `skip_shared and router_override != null`).
-        const ffn = try sushi_exl3.moeSitu(s, expert_x, mw.routedBank(), routing.inds, routing.norm_scores, self.config.expertDecode(), false, c.gate_softcap, c.up_softcap);
+        const ffn = if (self.expert_stream != null)
+            try self.moeMLPStreamedWithRouting(
+                ctx,
+                expert_x,
+                mw,
+                @intCast(real),
+                routing.inds,
+                routing.norm_scores,
+                logits,
+                c.gate_softcap,
+                c.up_softcap,
+            )
+        else
+            try sushi_exl3.moeSitu(s, expert_x, mw.routedBank(), routing.inds, routing.norm_scores, self.config.expertDecode(), false, c.gate_softcap, c.up_softcap);
         defer _ = mlx.mlx_array_free(ffn);
         const ffn2 = try reshape(s, ffn, &[_]c_int{ rows, dim });
         defer _ = mlx.mlx_array_free(ffn2);

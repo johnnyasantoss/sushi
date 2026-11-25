@@ -80,10 +80,8 @@ pub const State = struct {
     /// `deinit` can release every array and blank the entry.
     layers: []Layer = &[_]Layer{},
     /// The routed experts (step 6A), one `MoeMlpWeights` bank per REAL layer: the pack's dense
-    /// router and its F32 selection bias plus the stacked EXL3 `switch_mlp` banks, assembled as
-    /// the trunk's generic MoE branch assembles them (`inkling2_engine`). The `switch_*` arrays
-    /// alias the weight map, which `model_load` keeps alive for the trunk's lifetime; only the
-    /// transposed/widened router copies are State's own, listed in `moe_owned`. `shell.moe_layers`
+    /// router and its F32 selection bias plus resident EXL3 `switch_mlp` banks. Streamed loads
+    /// keep only the router here; the shared engine supplies expert slabs. `shell.moe_layers`
     /// stays null — the trunk's eval and deinit never see these.
     moe: ?[]trunk.MoeMlpWeights = null,
     /// The lazy router work the MoE bind created (transpose + f32 widen), evaluated with the
