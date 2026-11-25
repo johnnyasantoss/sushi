@@ -14,6 +14,7 @@ const arch_moe = @import("../arch/moe.zig");
 const inkling2_state = @import("inkling2_state.zig");
 const inkling2_attention = @import("inkling2_attention.zig");
 const inkling2_mtp = @import("inkling2_mtp.zig");
+const sushi_exl3 = @import("sushi_exl3");
 const Trunk = trunk.Trunk;
 const Weights = trunk.Weights;
 
@@ -196,10 +197,10 @@ fn bindInkling2Layers(
     zeros = .{ .ctx = null };
 }
 
-/// The routed experts (step 6A): per REAL layer, the stacked EXL3 switch bank out of the weight
-/// map's `switch_mlp` keys, the pack's dense router and its F32 selection bias, assembled exactly
-/// as the trunk's generic MoE branch assembles them (trunk.zig's `else if (layer_is_moe)` arm —
-/// `shell.moe_layers` stays null, option B). The router is then transposed and widened to f32
+/// The routed experts (step 6A): per REAL layer, the resident EXL3 switch bank out of the weight
+/// map's `switch_mlp` keys, or an empty bank for streaming, plus the pack's dense router and its
+/// F32 selection bias. The router is assembled exactly as the trunk's generic MoE branch does;
+/// `shell.moe_layers` stays null, option B. The router is then transposed and widened to f32
 /// once, mirroring the trunk's load-time widen under the arch's `widensRouter` hook, and the
 /// layer binds: `bindLinears` solves the router `Linear` (the default `arch/moe.routerLogits`
 /// path applies it), `bindSwitchParams` prices the banks into `switch_qp` for the forward's
@@ -224,21 +225,37 @@ fn bindInkling2Moe(
     var buf: [256]u8 = undefined;
     for (0..c.layers) |i| {
         const li: u32 = @intCast(i);
-        const bank = try trunk.loadSwitchMlpBank(weights, &buf, "model.llm", li, true, &config, s);
+        var bank_ragged: ?sushi_exl3.Ragged = null;
+        var gate_w = mlx.mlx_array_new();
+        var gate_s = mlx.mlx_array_new();
+        var gate_b = mlx.mlx_array_new();
+        var up_w = mlx.mlx_array_new();
+        var up_s = mlx.mlx_array_new();
+        var up_b = mlx.mlx_array_new();
+        var down_w = mlx.mlx_array_new();
+        var down_s = mlx.mlx_array_new();
+        var down_b = mlx.mlx_array_new();
+        if (!config.expert_streaming) {
+            const bank = try trunk.loadSwitchMlpBank(weights, &buf, "model.llm", li, true, &config, s);
+            bank_ragged = bank.ragged;
+            gate_w, gate_s, gate_b = .{ bank.gate_w, bank.gate_s, bank.gate_b };
+            up_w, up_s, up_b = .{ bank.up_w, bank.up_s, bank.up_b };
+            down_w, down_s, down_b = .{ bank.down_w, bank.down_s, bank.down_b };
+        }
         banks[i] = .{
             .router_w = try bound(weights, try lname(&buf, i, ".mlp.gate.weight")),
             .router_s = mlx.mlx_array_new(),
             .router_b = mlx.mlx_array_new(),
-            .exl3_ragged = bank.ragged,
-            .switch_gate_w = bank.gate_w,
-            .switch_gate_s = bank.gate_s,
-            .switch_gate_b = bank.gate_b,
-            .switch_up_w = bank.up_w,
-            .switch_up_s = bank.up_s,
-            .switch_up_b = bank.up_b,
-            .switch_down_w = bank.down_w,
-            .switch_down_s = bank.down_s,
-            .switch_down_b = bank.down_b,
+            .exl3_ragged = bank_ragged,
+            .switch_gate_w = gate_w,
+            .switch_gate_s = gate_s,
+            .switch_gate_b = gate_b,
+            .switch_up_w = up_w,
+            .switch_up_s = up_s,
+            .switch_up_b = up_b,
+            .switch_down_w = down_w,
+            .switch_down_s = down_s,
+            .switch_down_b = down_b,
             .shared_gate_w = mlx.mlx_array_new(),
             .shared_gate_s = mlx.mlx_array_new(),
             .shared_gate_b = mlx.mlx_array_new(),

@@ -861,6 +861,7 @@ pub const ModelConfig = struct {
     }
 
     pub fn expertLayerCount(self: *const ModelConfig) u32 {
+        if (self.inkling2) |c| return c.layers;
         return self.num_hidden_layers -| self.first_k_dense_replace;
     }
 
@@ -951,7 +952,7 @@ pub const ModelConfig = struct {
     /// The routed-expert geometry every streamed store, cache and bill reads.
     pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
         return .{
-            .layers = @intCast(self.num_hidden_layers),
+            .layers = @intCast(if (self.inkling2 != null) self.expertLayerCount() else self.num_hidden_layers),
             .experts = @intCast(self.num_experts),
             .hidden = if (self.expert_hidden != 0) self.expert_hidden else self.hidden_size,
             .fused_prefix = self.expert_key_prefix orelse "model.language_model.layers.",

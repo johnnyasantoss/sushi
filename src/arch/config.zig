@@ -18,7 +18,7 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 /// How a pack stores the routed experts the streamed loader reads; the layout probe of its weight map follows it. The
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
 /// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer (Hy4-Flash).
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks };
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, inkling_loop_banks };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {

@@ -238,8 +238,8 @@ fn stackLayerExperts(
     };
 }
 
-/// The resident trunk, the routed experts' stacked `switch_mlp` banks, and the vision tower when
-/// asked for; the MTP head stays unread.
+/// The resident trunk, optionally stacked `switch_mlp` banks, and the vision tower when asked
+/// for; streamed loads leave the routed banks to the SSD engine and the MTP head stays unread.
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
     const parts = Parts{ .vision = load_vision };
     var loaded = model.Weights.init(allocator);
@@ -284,10 +284,9 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
             key_owned = false;
         }
     }
-    // The routed experts (step 6): each `exl3-layer-*` shard stacks into its layer's
-    // `switch_mlp` banks. Only the inkling2 EXL3 pack carries them — a BF16 source of the
-    // later convert step stores its experts under other names and gates this the same way.
-    if (config.inkling2) |c| if (c.quant_format == .inkling2_mini_exl3_v1) {
+    // The routed experts (step 6): resident loads stack each `exl3-layer-*` shard into its
+    // layer's `switch_mlp` banks; streamed loads leave those shards for QuantStore.
+    if (!config.expert_streaming) if (config.inkling2) |c| if (c.quant_format == .inkling2_mini_exl3_v1) {
         for (0..c.layers) |l| try stackLayerExperts(allocator, &reader, &loaded, config, model_dir, @intCast(l));
         log.info("[inkling2] stacked {d} expert layers into switch_mlp banks\n", .{c.layers});
     };
