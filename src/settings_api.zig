@@ -1906,6 +1906,24 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }
 
+test "settings api: an unloaded Inkling stub exposes its SSD budget setting" {
+    const t = testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/inkling2_loop.json") });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var row: ModelRow = .{ .id = "inkling", .path = path, .state = "unloaded", .bytes = 5, .index_complete = true };
+    row.fit.arch = "inkling2_loop";
+    row.fit = stubFit(io, t.allocator, &row);
+
+    try t.expect(row.fit.streams_experts);
+    try t.expect(model_settings.applies("ssd_budget_gb", row.fit));
+    try t.expect(!model_settings.applies("ssd_prefetch", row.fit));
+}
+
 test "settings api: each model lists the limits its arch and pack put on its keys, and nothing for a key it does not constrain" {
     var file = try model_settings.parse(testing.allocator, "{}");
     defer file.deinit();
