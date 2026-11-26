@@ -349,8 +349,16 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
     }
     // The convert step's activation capture: armed from the environment (the capture sets
     // `imatrix.rows_request` around each staged load), null otherwise — the generic init
-    // arms the same collector through its expert-stream parts.
-    shell.imatrix = try imatrix_capture.Collector.forModel(allocator, s, config.model_type, config.num_hidden_layers, @intCast(config.num_experts));
+    // arms the same collector through its expert-stream parts, and a streamed load arms its
+    // engine there too. This arch builds its own shell, so it must do both here: with no
+    // engine the forward meets `expert_stream == null` and reads banks this load never bound.
+    if (config.expert_streaming) {
+        const parts = try Trunk.initExpertStream(allocator, &config, s);
+        shell.expert_stream = parts.engine;
+        shell.imatrix = parts.imatrix;
+    } else {
+        shell.imatrix = try imatrix_capture.Collector.forModel(allocator, s, config.model_type, config.num_hidden_layers, @intCast(config.num_experts));
+    }
     try materializeAffine(allocator, config, weights, s);
     const emb = try bound(weights, "model.llm.embed.weight");
     const embed_norm = try bound(weights, "model.llm.embed_norm.weight");
@@ -455,7 +463,7 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
         try mlx.check(mlx.mlx_eval(vec));
     }
     log.info("[inkling2] trunk bound: embed {d}x{d}, head {d}x{d}, {d} layers\n", .{
-        @as(u64, @intCast(mlx.getShape(emb)[0])), @as(u64, @intCast(mlx.getShape(emb)[1])),
+        @as(u64, @intCast(mlx.getShape(emb)[0])),  @as(u64, @intCast(mlx.getShape(emb)[1])),
         @as(u64, @intCast(mlx.getShape(head)[0])), @as(u64, @intCast(mlx.getShape(head)[1])),
         shell.arch_state.inkling2.layers.len,
     });
