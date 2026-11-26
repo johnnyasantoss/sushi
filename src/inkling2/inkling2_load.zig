@@ -14,12 +14,17 @@ const inkling2_mtp = @import("inkling2_mtp.zig");
 const expert_exl3 = @import("sushi_exl3").format;
 const ModelConfig = model.ModelConfig;
 
-pub const Parts = struct { vision: bool };
+pub const Parts = struct { vision: bool, streamed: bool = false };
 
 /// Does the load keep `key`? The routed experts ride their own banks (`mlp.experts.*`), which the MoE step reads;
-/// the vision tower only when asked; everything else under `model.llm.` is the dense trunk.
+/// the vision tower only when asked; everything else under `model.llm.` is the dense trunk. A streamed load of a
+/// converted pack also leaves its pre-stacked `switch_mlp` banks to QuantStore rather than faulting them into RAM.
 pub fn keeps(key: []const u8, parts: Parts) bool {
-    if (std.mem.startsWith(u8, key, "model.llm.")) return std.mem.indexOf(u8, key, ".mlp.experts.") == null;
+    if (std.mem.startsWith(u8, key, "model.llm.")) {
+        if (std.mem.indexOf(u8, key, ".mlp.experts.") != null) return false;
+        if (parts.streamed and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null) return false;
+        return true;
+    }
     if (parts.vision and std.mem.startsWith(u8, key, "model.visual.")) return true;
     return false;
 }
@@ -241,7 +246,7 @@ fn stackLayerExperts(
 /// The resident trunk, optionally stacked `switch_mlp` banks, and the vision tower when asked
 /// for; streamed loads leave the routed banks to the SSD engine and the MTP head stays unread.
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
-    const parts = Parts{ .vision = load_vision };
+    const parts = Parts{ .vision = load_vision, .streamed = config.expert_streaming };
     var loaded = model.Weights.init(allocator);
     errdefer loaded.deinit();
     var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
