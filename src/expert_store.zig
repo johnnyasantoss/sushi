@@ -186,6 +186,21 @@ fn inklingExl3TensorKey(buf: []u8, layer: u16, expert: u16, projection: Projecti
     });
 }
 
+/// The same bank under a converted pack's pre-stacked grammar: one tensor holds every expert of
+/// this projection and part, expert-major, so the store slices it per expert instead.
+fn inklingStackedTensorKey(buf: []u8, layer: u16, projection: Projection, part: Part) ![]const u8 {
+    const suffix: []const u8 = switch (part) {
+        .weight => "trellis",
+        .scales => "suh",
+        .biases => "svh",
+    };
+    return std.fmt.bufPrint(buf, "model.llm.layers.{d}.mlp.switch_mlp.{s}_proj.{s}", .{
+        layer,
+        @tagName(projection),
+        suffix,
+    });
+}
+
 fn parseInklingExl3Key(key: []const u8) InklingExl3KeyParse {
     const prefix = "model.llm.layers.";
     if (!std.mem.startsWith(u8, key, prefix)) return .not_family;
@@ -522,7 +537,8 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
         .exl3_k4 => parseInklingExl3Key(key) == .valid or (std.mem.startsWith(u8, key, "language_model.model.layers.") or
             std.mem.startsWith(u8, key, "language_model.mtp.") or
             std.mem.startsWith(u8, key, "model.language_model.layers.") or
-            std.mem.startsWith(u8, key, "model.layers.")) and
+            std.mem.startsWith(u8, key, "model.layers.") or
+            std.mem.startsWith(u8, key, "model.llm.layers.")) and
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
         .mxfp4_split => std.mem.startsWith(u8, key, "model.layers.") and
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
@@ -570,6 +586,34 @@ fn inklingExl3BankComplete(map: std.json.ObjectMap, layers: u16, experts: ?u16, 
         }
     }
     return true;
+}
+
+/// A converted pack's banks arrive pre-stacked — nine `[E, …]` tensors per layer, every expert
+/// contiguous inside its own. Mixed with the per-expert leaves the pack is corrupt, so any
+/// `mlp.experts.*` key refuses it; completeness then means all nine keys per routed layer.
+fn inklingStackedBankComplete(map: std.json.ObjectMap, layers: u16, first_moe_layer: u16) bool {
+    if (layers == 0 or first_moe_layer >= layers) return false;
+    for (map.keys()) |key| {
+        if (std.mem.indexOf(u8, key, ".mlp.experts.") != null) return false;
+    }
+    var key_buf: [192]u8 = undefined;
+    for (first_moe_layer..layers) |layer_usize| {
+        const layer: u16 = @intCast(layer_usize);
+        for ([_]Projection{ .gate, .up, .down }) |projection| {
+            for ([_]Part{ .weight, .scales, .biases }) |part| {
+                const key = inklingStackedTensorKey(&key_buf, layer, projection, part) catch return false;
+                if (!stringAt(map, key)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Either Inkling bank layout this build streams: the official pack's per-expert leaves or a
+/// converted pack's pre-stacked banks, never a mix of the two.
+fn inklingBankComplete(map: std.json.ObjectMap, layers: u16, experts: ?u16, first_moe_layer: u16) bool {
+    if (inklingExl3BankComplete(map, layers, experts, first_moe_layer)) return true;
+    return inklingStackedBankComplete(map, layers, first_moe_layer);
 }
 
 fn mxfp4BankCompleteFromFirst(map: std.json.ObjectMap, layers: u16, first_moe_layer: u16) bool {
@@ -809,7 +853,7 @@ fn layoutOfWeightMap(model_type: []const u8, map: std.json.ObjectMap, layers: u1
     if (!isExpertStreamingArch(model_type)) return null;
     const source = expertSourceOf(model_type);
     if (source == .inkling_loop_banks)
-        return if (inklingExl3BankComplete(map, layers, null, first_moe_layer)) .exl3_k4 else null;
+        return if (inklingBankComplete(map, layers, null, first_moe_layer)) .exl3_k4 else null;
     if (source == .individual_source) {
         if (exl3BankComplete(map, EXL3_PREFIXES[2], first_moe_layer, layers)) {
             for (map.keys()) |key| {
@@ -1117,7 +1161,7 @@ pub const QuantStore = struct {
                 &files_list,
                 &store,
             );
-        } else if (chosen == .exl3_k4 and inklingExl3BankComplete(weight_map, geometry.layers, geometry.experts, first_layer)) {
+        } else if (chosen == .exl3_k4 and inklingBankComplete(weight_map, geometry.layers, geometry.experts, first_layer)) {
             store.tile_order = .pack;
             try populateInklingExl3Store(allocator, model_dir, weight_map, &files_list, &store);
         } else {
@@ -1437,8 +1481,16 @@ fn populateInklingExl3Store(
     store: *QuantStore,
 ) !void {
     const g = store.geometry;
-    if (!inklingExl3BankComplete(weight_map, g.layers, g.experts, g.first_moe_layer)) return error.MissingExpertTensor;
+    if (!inklingBankComplete(weight_map, g.layers, g.experts, g.first_moe_layer)) return error.MissingExpertTensor;
     var key_buf: [192]u8 = undefined;
+    // The probe accepted either grammar; resolve which by asking for an official-pack leaf.
+    const stacked = blk: {
+        var probe: [192]u8 = undefined;
+        const first = inklingExl3TensorKey(&probe, g.first_moe_layer, 0, .gate, .weight) catch break :blk false;
+        break :blk weight_map.get(first) == null;
+    };
+    // A stacked bank carries one extra leading expert dim; its per-expert slab starts one slot in.
+    const base: u8 = if (stacked) 1 else 0;
     var metadata_ready = false;
     for (g.first_moe_layer..g.layers) |layer_usize| {
         const layer: u16 = @intCast(layer_usize);
@@ -1454,8 +1506,10 @@ fn populateInklingExl3Store(
                         .scales => scalesOf(projection),
                         .biases => biasesOf(projection),
                     };
-                    const key = inklingExl3TensorKey(&key_buf, layer, expert, projection, part) catch
-                        return error.InvalidExpertGeometry;
+                    const key = if (stacked)
+                        inklingStackedTensorKey(&key_buf, layer, projection, part) catch return error.InvalidExpertGeometry
+                    else
+                        inklingExl3TensorKey(&key_buf, layer, expert, projection, part) catch return error.InvalidExpertGeometry;
                     const mapped = weight_map.get(key) orelse return error.MissingExpertTensor;
                     if (mapped != .string) return error.InvalidSafetensorsIndex;
                     const file = try openSource(allocator, files_list, model_dir, mapped.string);
@@ -1464,57 +1518,72 @@ fn populateInklingExl3Store(
                         error.SafetensorsTensorOutOfBounds => error.ExpertTensorOutOfBounds,
                         else => error.InvalidExpertTensor,
                     };
+                    const want_rank: u8 = switch (part) {
+                        .weight => 3 + base,
+                        .scales, .biases => 1 + base,
+                    };
+                    if (region.rank != want_rank) return error.Exl3TrellisGeometry;
+                    var slot_bytes = region.tensor_bytes;
+                    var span_off = std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor;
+                    if (stacked) {
+                        const experts: u64 = g.experts;
+                        if (region.shape[0] != experts or region.tensor_bytes % experts != 0)
+                            return error.Exl3TrellisGeometry;
+                        slot_bytes = region.tensor_bytes / experts;
+                        const stride = std.math.mul(u64, @as(u64, expert), slot_bytes) catch return error.InvalidExpertTensor;
+                        span_off = std.math.add(u64, span_off, stride) catch return error.InvalidExpertTensor;
+                    }
+                    const s0 = region.shape[base];
                     const rows: u64 = switch (part) {
                         .weight => blk: {
-                            if (region.rank != 3 or region.dtype != .u16 or region.shape[0] != in_dim / 16 or
-                                region.shape[1] != out_dim / 16)
+                            const s1 = region.shape[base + 1];
+                            const s2 = region.shape[base + 2];
+                            if (region.dtype != .u16 or s0 != in_dim / 16 or s1 != out_dim / 16)
                                 return error.Exl3TrellisGeometry;
-                            const n = std.math.cast(u32, region.shape[2]) orelse return error.Exl3TrellisGeometry;
+                            const n = std.math.cast(u32, s2) orelse return error.Exl3TrellisGeometry;
                             const rate = expert_exl3.kFromPackedDim(n) orelse return error.Exl3TrellisGeometry;
                             if (rate.n > g.exl3_n or !rate.in(g.exl3_rates)) return error.Exl3CodebookTableRateMissing;
-                            const bytes = std.math.mul(u64, std.math.mul(u64, region.shape[0], region.shape[1]) catch return error.InvalidExpertTensor, region.shape[2]) catch return error.InvalidExpertTensor;
+                            const bytes = std.math.mul(u64, std.math.mul(u64, s0, s1) catch return error.InvalidExpertTensor, s2) catch return error.InvalidExpertTensor;
                             const expected_bytes = std.math.mul(u64, bytes, 2) catch return error.InvalidExpertTensor;
-                            if (region.tensor_bytes != expected_bytes) return error.InvalidExpertTensor;
-                            break :blk region.shape[0];
+                            if (slot_bytes != expected_bytes) return error.InvalidExpertTensor;
+                            break :blk s0;
                         },
                         .scales => blk: {
-                            if (region.rank != 1 or region.dtype != .f16 or region.shape[0] != in_dim or
-                                region.tensor_bytes != in_dim * 2)
+                            if (region.dtype != .f16 or s0 != in_dim or slot_bytes != in_dim * 2)
                                 return error.Exl3TrellisGeometry;
                             break :blk 1;
                         },
                         .biases => blk: {
-                            if (region.rank != 1 or region.dtype != .f16 or region.shape[0] != out_dim or
-                                region.tensor_bytes != out_dim * 2)
+                            if (region.dtype != .f16 or s0 != out_dim or slot_bytes != out_dim * 2)
                                 return error.Exl3TrellisGeometry;
                             break :blk 1;
                         },
                     };
                     const cols: u64 = switch (part) {
-                        .weight => std.math.mul(u64, region.shape[1], region.shape[2]) catch return error.InvalidExpertTensor,
-                        .scales => region.shape[0],
-                        .biases => region.shape[0],
+                        .weight => std.math.mul(u64, region.shape[base + 1], region.shape[base + 2]) catch return error.InvalidExpertTensor,
+                        .scales => s0,
+                        .biases => s0,
                     };
                     if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(u32))
                         return error.InvalidExpertTensor;
                     const ci = @backingInt(component);
                     const dtype: io_mod.Dtype = if (part == .weight) .u16 else .f16;
-                    const packed_n: u32 = if (part == .weight) std.math.cast(u32, region.shape[2]) orelse return error.InvalidExpertTensor else 0;
+                    const packed_n: u32 = if (part == .weight) std.math.cast(u32, region.shape[base + 2]) orelse return error.InvalidExpertTensor else 0;
                     if (!metadata_ready) {
                         store.rows[ci] = @intCast(rows);
                         store.cols[ci] = @intCast(cols);
                         store.dtypes[ci] = dtype;
-                        store.slot_bytes[ci] = region.tensor_bytes;
+                        store.slot_bytes[ci] = slot_bytes;
                         store.packed_n[ci] = packed_n;
                     } else if (store.rows[ci] != rows or store.cols[ci] != cols or store.dtypes[ci] != dtype or
-                        store.slot_bytes[ci] != region.tensor_bytes or store.packed_n[ci] != packed_n)
+                        store.slot_bytes[ci] != slot_bytes or store.packed_n[ci] != packed_n)
                     {
                         return error.MixedExpertBankGeometry;
                     }
                     store.spans[store.sourceIndex(layer, expert, component)] = .{
                         .file = file,
-                        .offset = std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor,
-                        .len = region.tensor_bytes,
+                        .offset = span_off,
+                        .len = slot_bytes,
                     };
                     if (layer == g.first_moe_layer and expert == 0 and projection == .down and part == .biases)
                         metadata_ready = true;
@@ -1879,6 +1948,148 @@ fn writeTinyInklingExl3Checkpoint(
     try dir.writeFile(io, .{ .sub_path = "inkling-exl3.safetensors", .data = file_bytes });
     try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
     return file_bytes;
+}
+
+/// A converted pack's stand-in: the same nine banks per layer, pre-stacked into one `[E, …]`
+/// tensor per projection and part — the grammar every `inkling2-conv-*` pack carries on disk.
+fn writeTinyInklingStackedCheckpoint(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    experts: u16,
+    hidden: u32,
+    inter: u32,
+) !void {
+    if (experts == 0 or hidden == 0 or inter == 0 or hidden % 16 != 0 or inter % 16 != 0)
+        return error.InvalidExpertGeometry;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Plan = struct { offset: u64, len: u64 };
+    var plans: std.ArrayList(Plan) = .empty;
+    defer plans.deinit(allocator);
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(allocator);
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(allocator);
+    try header.append(allocator, '{');
+    try index.appendSlice(allocator, "{\"weight_map\":{");
+
+    var payload_len: u64 = 0;
+    var entry_count: usize = 0;
+    var key_buf: [192]u8 = undefined;
+    for ([_]Projection{ .gate, .up, .down }) |projection| for ([_]Part{ .weight, .scales, .biases }) |part| {
+        const in_dim: u64 = if (projection == .down) inter else hidden;
+        const out_dim: u64 = if (projection == .down) hidden else inter;
+        const dtype: []const u8 = if (part == .weight) "U16" else "F16";
+        const shape = switch (part) {
+            .weight => try std.fmt.allocPrint(allocator, "[{d},{d},{d},{d}]", .{ experts, in_dim / 16, out_dim / 16, 64 }),
+            .scales => try std.fmt.allocPrint(allocator, "[{d},{d}]", .{ experts, in_dim }),
+            .biases => try std.fmt.allocPrint(allocator, "[{d},{d}]", .{ experts, out_dim }),
+        };
+        defer allocator.free(shape);
+        const len: u64 = switch (part) {
+            .weight => @as(u64, experts) * (in_dim / 16) * (out_dim / 16) * 64 * 2,
+            .scales => @as(u64, experts) * in_dim * 2,
+            .biases => @as(u64, experts) * out_dim * 2,
+        };
+        const key = try inklingStackedTensorKey(&key_buf, 0, projection, part);
+        const sep: []const u8 = if (entry_count == 0) "" else ",";
+        const entry = try std.fmt.allocPrint(
+            allocator,
+            "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}",
+            .{ sep, key, dtype, shape, payload_len, payload_len + len },
+        );
+        defer allocator.free(entry);
+        try header.appendSlice(allocator, entry);
+        const mapping = try std.fmt.allocPrint(allocator, "{s}\"{s}\":\"layer-0.safetensors\"", .{ sep, key });
+        defer allocator.free(mapping);
+        try index.appendSlice(allocator, mapping);
+        try plans.append(allocator, .{ .offset = payload_len, .len = len });
+        payload_len += len;
+        entry_count += 1;
+    };
+    try header.append(allocator, '}');
+    try index.appendSlice(allocator, "}}");
+
+    const payload_size: usize = std.math.cast(usize, payload_len) orelse return error.InvalidExpertGeometry;
+    const total_size = std.math.add(usize, 8 + header.items.len, payload_size) catch return error.InvalidExpertGeometry;
+    const file_bytes = try allocator.alloc(u8, total_size);
+    defer allocator.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
+    @memcpy(file_bytes[8..][0..header.items.len], header.items);
+    const payload = file_bytes[8 + header.items.len ..];
+    for (plans.items, 0..) |plan, i| {
+        const out = payload[@intCast(plan.offset)..][0..@intCast(plan.len)];
+        for (out, 0..) |*byte, j| byte.* = @truncate(j * 13 + i * 7);
+    }
+    try dir.writeFile(io, .{ .sub_path = "layer-0.safetensors", .data = file_bytes });
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+}
+
+fn inklingStackedIndexJson(allocator: std.mem.Allocator, layers: u16) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(allocator);
+    try b.appendSlice(allocator, "{\"weight_map\":{\"model.llm.layers.0.self_attn.q_proj.weight\":\"dense.safetensors\"");
+    var key_buf: [192]u8 = undefined;
+    for (0..layers) |layer_usize| for ([_]Projection{ .gate, .up, .down }) |projection| for ([_]Part{ .weight, .scales, .biases }) |part| {
+        try b.append(allocator, ',');
+        const key = try inklingStackedTensorKey(&key_buf, @intCast(layer_usize), projection, part);
+        try b.print(allocator, "\"{s}\":\"layer-{d}.safetensors\"", .{ key, layer_usize });
+    };
+    try b.appendSlice(allocator, "}}");
+    return b.toOwnedSlice(allocator);
+}
+
+test "inkling2 pre-stacked banks resolve as a streamed bank and refuse a mix" {
+    const t = std.testing;
+    const index = try inklingStackedIndexJson(t.allocator, 2);
+    defer t.allocator.free(index);
+    try t.expectEqual(Layout.exl3_k4, layoutFromIndexJsonWithFirstMoe(t.allocator, "inkling2_loop", index, 2, 0).?);
+    try t.expect(isRoutedExpertKey(.exl3_k4, "model.llm.layers.1.mlp.switch_mlp.gate_proj.trellis"));
+    try t.expect(!isRoutedExpertKey(.exl3_k4, "model.llm.layers.1.mlp.gate.weight"));
+
+    // A per-expert leaf beside the stacked banks is a corrupt pack, not a third layout.
+    const marker = "{\"weight_map\":{";
+    const at = std.mem.indexOf(u8, index, marker).?;
+    const mixed = try std.fmt.allocPrint(t.allocator, "{s}\"model.llm.layers.0.mlp.experts.0.gate_proj.trellis\":\"x\",{s}", .{
+        index[0 .. at + marker.len],
+        index[at + marker.len ..],
+    });
+    defer t.allocator.free(mixed);
+    try t.expect(layoutFromIndexJsonWithFirstMoe(t.allocator, "inkling2_loop", mixed, 1, 0) == null);
+}
+
+test "a converted pack's pre-stacked banks open as per-expert slabs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTinyInklingStackedCheckpoint(t.allocator, tmp.dir, 3, 64, 32);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(t.io, &path_buf);
+    const path = path_buf[0..path_len];
+    const geometry = Geometry{ .layers = 1, .experts = 3, .hidden = 64, .intermediate = 32, .exl3_n = 64 };
+
+    try t.expectEqual(Layout.exl3_k4, try streamingLayoutOfDir(t.allocator, t.io, "inkling2_loop", path, 1, 0));
+    var store = try QuantStore.openForLayout(t.allocator, path, geometry, .exl3_k4);
+    defer store.deinit();
+
+    // Every component bills one expert's slab, not the whole stacked tensor.
+    try t.expectEqual(@as(u64, 4 * 2 * 64 * 2), store.slotBytes(.gate_w));
+    try t.expectEqual(@as(u64, 64 * 2), store.slotBytes(.gate_s));
+    try t.expectEqual(@as(u64, 32 * 2), store.slotBytes(.gate_b));
+    try t.expectEqual(@as(u64, 2 * 4 * 64 * 2), store.slotBytes(.down_w));
+    try t.expectEqual(@as(u32, 4), store.rowsOf(.gate_w));
+    try t.expectEqual(@as(u32, 2 * 64), store.colsOf(.gate_w));
+    try t.expectEqual(@as(u32, 64), store.packed_n[@backingInt(Component.gate_w)]);
+
+    // Expert N's slab sits N strides into its tensor, contiguous with expert N-1's.
+    const at0 = store.spans[store.sourceIndex(0, 0, .gate_w)];
+    const at1 = store.spans[store.sourceIndex(0, 1, .gate_w)];
+    const at2 = store.spans[store.sourceIndex(0, 2, .gate_w)];
+    try t.expectEqual(@as(u64, 4 * 2 * 64 * 2), at0.len);
+    try t.expectEqual(at0.offset + at0.len, at1.offset);
+    try t.expectEqual(at1.offset + at1.len, at2.offset);
+    const bias0 = store.spans[store.sourceIndex(0, 0, .gate_b)];
+    const bias1 = store.spans[store.sourceIndex(0, 1, .gate_b)];
+    try t.expectEqual(bias0.offset + bias0.len, bias1.offset);
 }
 
 test "quantized expert geometry solves bits and group size from packed shapes" {
