@@ -592,8 +592,11 @@ pub fn splitSpecCaptures(s: mlx.mlx_stream, m: *const SSMCacheEntry, e: *SSMCach
 /// verify positions without it. Passing it explicitly is what lets one helper
 /// roll back both shapes.
 /// True when a verify left this entry's recurrent state recoverable at any accepted row.
+/// A conv-only capture (`spec_conv_input` alone — an arch whose entries carry no GDN
+/// recurrence, e.g. Inkling-2's four-channel window) qualifies: the conv arm of
+/// `ssmRollbackFromCapture` restores `conv_state` from it and leaves `ssm_state` alone.
 pub fn ssmHasSpecCapture(entry: *const SSMCacheEntry) bool {
-    return entry.spec_state_seq.ctx != null or entry.spec_replay.held();
+    return entry.spec_state_seq.ctx != null or entry.spec_replay.held() or entry.spec_conv_input.ctx != null;
 }
 
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {

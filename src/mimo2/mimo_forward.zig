@@ -1129,7 +1129,7 @@ pub fn mimoRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlp
 /// reference only narrows the final residual, so bf16 routing weights change
 /// near-tied expert contributions even when selection is unchanged.
 pub fn mimoRoutingChain(router_logits: mlx.mlx_array, expert_bias: mlx.mlx_array, k: c_int, route_norm: bool, route_scale: f32, s: mlx.mlx_stream) !Trunk.MoeRouting {
-    return sigmoidBiasRoutingChain(router_logits, expert_bias, k, route_norm, route_scale, .float32, s);
+    return moe_router.sigmoidBiasRoutingChain(router_logits, expert_bias, k, route_norm, route_scale, .float32, s);
 }
 
 // ── MiMo decode QKV prep: partial rope of Q and K + kv8 quantize of K and V, one dispatch ──
@@ -2644,86 +2644,6 @@ pub fn groupLimitedRouting(
     return .{ .inds = inds, .norm_scores = norm_scores };
 }
 
-pub fn sigmoidBiasRoutingChain(
-    router_logits: mlx.mlx_array,
-    expert_bias: mlx.mlx_array,
-    k: c_int,
-    route_norm: bool,
-    route_scale: f32,
-    output_dtype: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
-) !Trunk.MoeRouting {
-    var logits_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(logits_f32);
-    try mlx.check(mlx.mlx_astype(&logits_f32, router_logits, .float32, s));
-    var scores = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scores);
-    try mlx.check(mlx.mlx_sigmoid(&scores, logits_f32, s));
-
-    var biased = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(biased);
-    try mlx.check(mlx.mlx_add(&biased, scores, expert_bias, s));
-
-    var neg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg);
-    try mlx.check(mlx.mlx_negative(&neg, biased, s));
-    var partitioned = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(partitioned);
-    try mlx.check(mlx.mlx_argpartition_axis(&partitioned, neg, k - 1, -1, s));
-
-    const p_shape = mlx.getShape(partitioned);
-    var inds = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(inds);
-    {
-        var start_arr: [4]c_int = undefined;
-        var stop_arr: [4]c_int = undefined;
-        var strides_arr: [4]c_int = undefined;
-        for (0..p_shape.len) |d| {
-            start_arr[d] = 0;
-            stop_arr[d] = if (d == p_shape.len - 1) k else p_shape[d];
-            strides_arr[d] = 1;
-        }
-        try mlx.check(mlx.mlx_slice(&inds, partitioned, &start_arr, p_shape.len, &stop_arr, p_shape.len, &strides_arr, p_shape.len, s));
-    }
-
-    // Weights = ORIGINAL (unbiased) sigmoid scores at the selected indices.
-    var top = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top);
-    try mlx.check(mlx.mlx_take_along_axis(&top, scores, inds, -1, s));
-
-    var weights_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weights_f32);
-    if (route_norm and k > 1) {
-        var sum_raw = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum_raw);
-        try mlx.check(mlx.mlx_sum_axis(&sum_raw, top, -1, true, s));
-        const eps = mlx.mlx_array_new_float(1e-20);
-        defer _ = mlx.mlx_array_free(eps);
-        var sum_eps = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum_eps);
-        try mlx.check(mlx.mlx_add(&sum_eps, sum_raw, eps, s));
-        try mlx.check(mlx.mlx_divide(&weights_f32, top, sum_eps, s));
-    } else {
-        try mlx.check(mlx.mlx_array_set(&weights_f32, top));
-    }
-
-    var scaled = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scaled);
-    if (route_scale != 1.0) {
-        const scale_arr = mlx.mlx_array_new_float(route_scale);
-        defer _ = mlx.mlx_array_free(scale_arr);
-        try mlx.check(mlx.mlx_multiply(&scaled, weights_f32, scale_arr, s));
-    } else {
-        try mlx.check(mlx.mlx_array_set(&scaled, weights_f32));
-    }
-
-    var norm_scores = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(norm_scores);
-    try mlx.check(mlx.mlx_astype(&norm_scores, scaled, output_dtype, s));
-
-    return .{ .inds = inds, .norm_scores = norm_scores };
-}
-
 const ADD_RMSNORM_SOURCE =
     \\constexpr int SIMD_SIZE = 32;
     \\constexpr int NR = 4;              // RMS_N_READS
@@ -3425,7 +3345,7 @@ test "fused MoE router reproduces the sigmoid+bias routing chain" {
         return error.FusedRouterDeclined;
     defer _ = mlx.mlx_array_free(fused.inds);
     defer _ = mlx.mlx_array_free(fused.norm_scores);
-    const chain = try sigmoidBiasRoutingChain(lbf, bias, K, true, ROUTE_SCALE, .bfloat16, s);
+    const chain = try moe_router.sigmoidBiasRoutingChain(lbf, bias, K, true, ROUTE_SCALE, .bfloat16, s);
     defer _ = mlx.mlx_array_free(chain.inds);
     defer _ = mlx.mlx_array_free(chain.norm_scores);
 
@@ -3719,7 +3639,7 @@ test "sigmoidBiasRoutingChain selects on biased scores but weights by original s
     defer _ = mlx.mlx_array_free(bias);
 
     const scale: f32 = 2.0;
-    const routed = try sigmoidBiasRoutingChain(logits, bias, 2, true, scale, .bfloat16, s);
+    const routed = try moe_router.sigmoidBiasRoutingChain(logits, bias, 2, true, scale, .bfloat16, s);
     defer _ = mlx.mlx_array_free(routed.inds);
     defer _ = mlx.mlx_array_free(routed.norm_scores);
 
@@ -3784,7 +3704,7 @@ test "sigmoidBiasRoutingChain route_norm=false keeps raw sigmoid weights (scaled
     const bias = mlx.mlx_array_new_data(&bias_data, &bias_shape, 1, .float32);
     defer _ = mlx.mlx_array_free(bias);
 
-    const routed = try sigmoidBiasRoutingChain(logits, bias, 2, false, 2.0, .bfloat16, s);
+    const routed = try moe_router.sigmoidBiasRoutingChain(logits, bias, 2, false, 2.0, .bfloat16, s);
     defer _ = mlx.mlx_array_free(routed.inds);
     defer _ = mlx.mlx_array_free(routed.norm_scores);
 

@@ -116,6 +116,10 @@ pub const HF_ORG = "beamster";
 /// the README and docs/usage.md state; `sushi list` shows them in the arch gate's order.
 pub const aliases = packs.aliases;
 
+/// The pack an offline `sushi list` hints at with `sushi pull`; null when the build publishes none (an arch-sliced
+/// build whose arches convert locally, like qwen35 or inkling2).
+pub const first_alias: ?packs.Alias = if (packs.aliases.len == 0) null else packs.aliases[0];
+
 /// The published packs as the update check sees them.
 pub const known_packs = blk: {
     var k: [aliases.len]pack_update.Known = undefined;
@@ -1141,7 +1145,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
         if (!online) {
             try w.print("no models yet (looked in {s})\n", .{root});
             // A build whose archs ship no pack yet (Hy4-Flash alone) has no name to suggest.
-            if (packs.aliases.len > 0) try w.print("try: sushi pull {s}\n", .{packs.aliases[0].name});
+            if (first_alias) |a| try w.print("try: sushi pull {s}\n", .{a.name});
         }
         return;
     };
@@ -1177,7 +1181,11 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
         }
     }
     if (count == 0 and !online) {
-        if (packs.aliases.len > 0) try w.print("(none) — try: sushi pull {s}\n", .{packs.aliases[0].name}) else try w.writeAll("(none)\n");
+        if (first_alias) |a| {
+            try w.print("(none) — try: sushi pull {s}\n", .{a.name});
+        } else {
+            try w.print("(none)\n", .{});
+        }
     }
 }
 

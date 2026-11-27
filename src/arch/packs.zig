@@ -140,6 +140,8 @@ test "every arch declares a product name and at least one pack" {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         const p = registry.Mod(t).packs;
         try std.testing.expect(p.product.len > 0);
+        // inkling2 (Inkling-2-Mini) converts locally from the upstream checkpoint (encoder step) and publishes no pack alias.
+        if (comptime std.mem.eql(u8, @tagName(t), "inkling2")) continue;
         try std.testing.expect(p.aliases.len > 0);
     }
 }

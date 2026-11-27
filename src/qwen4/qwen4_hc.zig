@@ -1994,7 +1994,7 @@ test "a closure's op chain gives MLX's bytes on the engine's stream with no MLX 
     // (the bar of "gdn gate at f32"); a bf16 output rounds that away.
     const Case = struct { name: []const u8, closure: ?mlx.mlx_closure, inputs: []const Input, exact: bool = true };
     const cases = [_]Case{
-        .{ .name = "gdn gate", .closure = st.compiled_gdn_gate, .inputs = &.{ .{ .shape = &.{48} }, .{ .shape = &.{ 1, 3, 48 }, .scale = 16 }, .{ .shape = &.{48} } }, .exact = false },
+        .{ .name = "gdn gate", .closure = xfm.gdn_scratch.compiled_gate, .inputs = &.{ .{ .shape = &.{48} }, .{ .shape = &.{ 1, 3, 48 }, .scale = 16 }, .{ .shape = &.{48} } }, .exact = false },
         .{ .name = "hc silu", .closure = st.compiled_hc_silu, .inputs = &.{.{ .shape = &.{ 1, 3, 40 } }} },
         .{ .name = "hc mix", .closure = st.compiled_hc_mix, .inputs = &.{ .{ .shape = &.{ 1, 3, 4, 64 } }, .{ .shape = &.{ 1, 3, 4, 64 } } } },
         .{ .name = "hc inj", .closure = st.compiled_hc_inj, .inputs = &.{.{ .shape = &.{ 1, 3, 4 } }} },

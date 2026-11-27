@@ -6,6 +6,17 @@ const shard = @import("shard.zig");
 const source = @import("source.zig");
 
 const trunk_prefix = "language_model.model.layers.";
+const inkling_prefix = "model.llm.layers.";
+const layer_prefixes = [_][]const u8{ trunk_prefix, inkling_prefix };
+
+/// Which layer naming the pack uses for `name` (qwen's `language_model.model.layers.` or
+/// inkling2's identity `model.llm.layers.`), null for a global tensor.
+fn layerPrefix(name: []const u8) ?[]const u8 {
+    for (layer_prefixes) |p| {
+        if (std.mem.startsWith(u8, name, p)) return p;
+    }
+    return null;
+}
 
 pub const PackTensor = struct { file: usize, at: u64, len: u64, dtype: []u8, shape: []usize };
 
@@ -120,12 +131,12 @@ pub fn isRerounded(file_name: []const u8) bool {
 }
 
 fn isLayerTensor(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, trunk_prefix);
+    return layerPrefix(name) != null;
 }
 
 fn layerOf(name: []const u8) ?u32 {
-    if (!isLayerTensor(name)) return null;
-    const rest = name[trunk_prefix.len..];
+    const p = layerPrefix(name) orelse return null;
+    const rest = name[p.len..];
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
     return std.fmt.parseInt(u32, rest[0..dot], 10) catch null;
 }
@@ -136,7 +147,7 @@ pub fn writeGlobals(allocator: std.mem.Allocator, io: std.Io, map: *const PackMa
     var b = pack.ShardBuilder.init(allocator);
     defer b.deinit();
     for (names) |name| {
-        if (isLayerTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
+        if (isLayerTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.") or std.mem.startsWith(u8, name, "model.visual.")) continue;
         const t = map.map.get(name).?;
         const raw = try allocator.alloc(u8, @intCast(t.len));
         defer allocator.free(raw);
@@ -146,7 +157,7 @@ pub fn writeGlobals(allocator: std.mem.Allocator, io: std.Io, map: *const PackMa
     try b.flush(io, root, "globals.safetensors", &.{.{ "format", "mlx" }});
 }
 
-pub fn writePlaceholderExperts(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, geom: anytype, rate: format.Rate, dec: format.Decode) !void {
+pub fn writePlaceholderExperts(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, prefix: []const u8, geom: anytype, rate: format.Rate, dec: format.Decode) !void {
     const projs = [3][2]usize{ .{ geom.hidden, geom.inter }, .{ geom.hidden, geom.inter }, .{ geom.inter, geom.hidden } };
     var banks: [3]shard.Bank = undefined;
     var made: usize = 0;
@@ -170,14 +181,15 @@ pub fn writePlaceholderExperts(allocator: std.mem.Allocator, io: std.Io, root: s
     }
     var quant_buf: [160]u8 = undefined;
     root.deleteFile(io, "layer-0.safetensors") catch {};
-    _ = try shard.writeLayer(allocator, io, root, shard.trunk_prefix, 0, .{ .gate = banks[0], .up = banks[1], .down = banks[2], .rate = rate, .dec = dec }, &quant_buf);
+    _ = try shard.writeLayer(allocator, io, root, prefix, 0, .{ .gate = banks[0], .up = banks[1], .down = banks[2], .rate = rate, .dec = dec }, &quant_buf);
 }
 
 fn renamePrefix(allocator: std.mem.Allocator, name: []const u8, from: u32, to_ple_of: ?u32) ![]u8 {
     _ = to_ple_of;
+    const p = layerPrefix(name) orelse return error.UnknownSourceTensor;
     var from_buf: [96]u8 = undefined;
-    const from_text = try std.fmt.bufPrint(&from_buf, "{s}{d}.", .{ trunk_prefix, from });
-    return std.fmt.allocPrint(allocator, "{s}0.{s}", .{ trunk_prefix, name[from_text.len..] });
+    const from_text = try std.fmt.bufPrint(&from_buf, "{s}{d}.", .{ p, from });
+    return std.fmt.allocPrint(allocator, "{s}0.{s}", .{ p, name[from_text.len..] });
 }
 
 pub const Kind = enum { linear, full };
@@ -229,7 +241,38 @@ fn patchedSourceConfig(allocator: std.mem.Allocator, stage: Stage) ![]u8 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, stage.source_config, .{});
     var root = parsed.object;
     var text = root.get("text_config").?.object;
+    const model_type = if (root.get("model_type")) |mt| (if (mt == .string) mt.string else "") else "";
+    const inkling2 = std.mem.eql(u8, model_type, "inkling2_loop");
     try text.put(a, "num_hidden_layers", .{ .integer = 1 });
+    if (inkling2) {
+        // One staged layer: the loop core collapses to a degenerate 1..1 window (no core
+        // layer re-runs, the expanded depth stays 1), local/full follows the staged kind,
+        // and the MTP block leaves — its target ids index the full loop-expanded depth a
+        // one-layer stage does not have. (`inkling2_config.parseLoop` must accept
+        // core_end == layers for this staged config to parse.)
+        var gate_rank: i64 = 64;
+        if (text.get("loop_config")) |lc| {
+            if (lc == .object) {
+                if (lc.object.get("gate_rank")) |gr| {
+                    if (gr == .integer) gate_rank = gr.integer;
+                }
+            }
+        }
+        var loop = std.json.ObjectMap.empty;
+        try loop.put(a, "core_start", .{ .integer = 1 });
+        try loop.put(a, "core_end", .{ .integer = 1 });
+        try loop.put(a, "num_passes", .{ .integer = 1 });
+        try loop.put(a, "gate_rank", .{ .integer = gate_rank });
+        try loop.put(a, "is_varloop", .{ .bool = false });
+        try text.put(a, "loop_config", .{ .object = loop });
+        var local = std.json.Array.init(a);
+        if (stage.kind == .linear) try local.append(.{ .integer = 0 });
+        try text.put(a, "local_layer_ids", .{ .array = local });
+        _ = root.orderedRemove("mtp_config");
+        try root.put(a, "text_config", .{ .object = text });
+        try root.put(a, "language_model_only", .{ .bool = true });
+        return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = root }, .{});
+    }
     var kinds = std.json.Array.init(a);
     try kinds.append(.{ .string = if (stage.kind == .full) "full_attention" else "linear_attention" });
     try text.put(a, "layer_types", .{ .array = kinds });
@@ -383,7 +426,7 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
         globals.deinit(allocator);
     }
     for (names) |name| {
-        if (isLayerTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
+        if (isLayerTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.") or std.mem.startsWith(u8, name, "model.visual.")) continue;
         try appendIndexEntry(allocator, &index, name, "globals.safetensors");
     }
     var globals_path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -434,13 +477,13 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     try b.flush(io, dir, "trunk.safetensors", &.{.{ "format", "mlx" }});
     for (layer_names.items) |n| try appendIndexEntry(allocator, &index, n, "trunk.safetensors");
     for (stage.overrides) |o| {
-        if (std.mem.startsWith(u8, o.base, trunk_prefix)) {
-            const rest = o.base[trunk_prefix.len..];
+        if (layerPrefix(o.base)) |p| {
+            const rest = o.base[p.len..];
             const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
             const li = std.fmt.parseInt(u32, rest[0..dot], 10) catch continue;
             const keep = li == stage.layer or (li == stage.ple_layer and std.mem.startsWith(u8, rest[dot + 1 ..], "ple.") and stage.layer != stage.ple_layer);
             if (!keep) continue;
-            const base = try std.fmt.allocPrint(allocator, "{s}0.{s}", .{ trunk_prefix, rest[dot + 1 ..] });
+            const base = try std.fmt.allocPrint(allocator, "{s}0.{s}", .{ p, rest[dot + 1 ..] });
             errdefer allocator.free(base);
             try renamed.append(allocator, .{ .base = base, .bits = o.bits, .group = o.group });
         } else {
@@ -561,7 +604,7 @@ test "layer_stage: one layer of a pack becomes a one-layer model whose names, in
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_abs = root_buf[0..try root.realPath(io, &root_buf)];
     try writeGlobals(t.allocator, io, &map, root);
-    try writePlaceholderExperts(t.allocator, io, root, .{ .experts = @as(usize, 2), .hidden = @as(usize, 128), .inter = @as(usize, 128) }, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w12 });
+    try writePlaceholderExperts(t.allocator, io, root, shard.trunk_prefix, .{ .experts = @as(usize, 2), .hidden = @as(usize, 128), .inter = @as(usize, 128) }, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w12 });
 
     try stageLayer(t.allocator, io, &map, root, "real", fixtureStage(&fx, 1, .full, .{ .shard = "layer-1.safetensors" }, root_abs));
     var stage = try root.openDir(io, "real", .{ .iterate = true });

@@ -142,8 +142,9 @@ pub const USAGE =
     \\  sushi convert vision-affine8 --model <pack> --out <dir>
     \\
     \\  Converts a Qwen3.8-Flash-Next, MiMo-V2.6-Flash or GLM-5.3-Flash source
-    \\  checkpoint (BF16, FP8 block or MXFP4) into a Sushi pack: the routed
-    \\  experts as EXL3, every other tensor in the format that model's packs
+    \\  checkpoint (BF16, FP8 block or MXFP4) — or an Inkling-2-Mini source,
+    \\  whose NVFP4/MXFP8 experts unpack to f32 first — into a Sushi pack: the
+    \\  routed experts as EXL3, every other tensor in the format that model's packs
     \\  serve. Any other architecture or format is refused by name.
     \\
     \\options:
@@ -622,7 +623,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     };
     defer model_dir.close(io);
     const arch = source.identifySourceDir(allocator, io, model_dir) catch |err| {
-        printOut("sushi convert: {s}: {s} is not a checkpoint this tool converts (Qwen3.8-Flash-Next, MiMo-V2.6-Flash, GLM-5.3-Flash)\n", .{ @errorName(err), opts.model });
+        printOut("sushi convert: {s}: {s} is not a checkpoint this tool converts (Qwen3.8-Flash-Next, MiMo-V2.6-Flash, GLM-5.3-Flash, Inkling-2-Mini)\n", .{ @errorName(err), opts.model });
         return err;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -667,7 +668,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     defer if (src) |*v| v.deinit();
     var capture: ?capture_mod.Capture = null;
     defer if (capture) |*c| c.deinit();
-    if (arch == .qwen4_exp) {
+    if (arch == .qwen4_exp or arch == .inkling2) {
         var tokenizer = try host.tokenizer.loadTokenizerAny(io, allocator, model_abs);
         defer tokenizer.deinit();
         if (opts.calib_ids.len != 0) {
