@@ -26,8 +26,13 @@ gather kernel indexes it directly. Per MoE layer `L` and projection `P` in
 | `<prefix>.layers.{L}.mlp.switch_mlp.{P}.svh` | `F16` | `[E, out]` |
 
 `<prefix>` is the arch's own nesting: `language_model.model` for `qwen4_exp`,
-`model` for `mimo_v2`. Every other module keeps the trunk's own names and
-layout; only the routed banks are EXL3.
+`model` for `mimo_v2`, and `language_model.model` for dense `qwen3_5` too —
+a dense pack stores every layer's MLP as an E=1 bank of this same shape, with a
+synthesized router `language_model.model.layers.{L}.mlp.gate.weight` (`BF16`,
+`[1, hidden]`, zeros) in a trunk shard, `num_experts: 1` /
+`num_experts_per_tok: 1` / `first_k_dense_replace: 0` in `config.json`, and no
+MTP bank (`mtp_num_hidden_layers: 0`). Every other module keeps the trunk's own
+names and layout; only the routed banks are EXL3.
 
 `n` is the packed halfwords per 256-weight tile and it, not an integer K, is
 what every reader keys on: weight `t`'s codeword is the 16-bit window ending at

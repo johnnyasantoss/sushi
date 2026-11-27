@@ -10,6 +10,7 @@ const mlx = @import("../mlx.zig");
 const mrope = @import("../mrope.zig");
 const kv_quant = @import("../kv_quant.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const gdn = @import("../gdn.zig");
 const verifyLmHeadProjection = qwen4_forward.verifyLmHeadProjection;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
@@ -612,7 +613,7 @@ test "MTP head: N=4 mlx_equal drafts/logits vs solo, with and without a stash" {
     defer xfm.deinit();
     try t.expect(xfm.arch_state.qwen4.mtp != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     var host_ids: [32]i32 = undefined;
@@ -876,7 +877,7 @@ test "qwen4 fixture vision: tower parity, pre-tile splice + M-RoPE prefill/decod
     try testing.expect(xfm.arch_state.qwen4.model != null);
     xfm.arch_state.qwen4.stream_f32 = true;
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var qv = try qwen_vision.QwenVision.init(allocator, config, &weights);
     defer qv.deinit();
@@ -1100,7 +1101,7 @@ test "qwen4 fixture bf16: residual streams track a bf16 reference (QWEN4_FIXTURE
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
@@ -1168,7 +1169,7 @@ test "qwen4 hc_mean capture is the mean of the four HC streams at the layer outp
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     const hc: usize = 4;
@@ -1230,7 +1231,7 @@ test "qwen4 batched decode: one forwardMoeBatchedDecode tick == two serial ticks
     try testing.expect(qwen4_forward.supportsBatchedGdnDecode(&xfm));
     xfm.arch_state.qwen4.stream_f32 = true;
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
@@ -1360,7 +1361,7 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
     defer xfm.deinit();
     try testing.expect(qwen4_forward.supportsBatchedQwen4Rows(&xfm));
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const n_layers = config.num_hidden_layers;
 
@@ -1484,7 +1485,7 @@ test "qwen4 deferred PLE: pipelined decode AND MTP verify widths match the direc
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     const State = struct {
@@ -1647,7 +1648,7 @@ test "qwen4 deferred PLE: the captured hidden the MTP head reads matches the eag
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     const eager = try Qwen4TestSlot.init(allocator, config.num_hidden_layers);
@@ -1731,7 +1732,7 @@ test "qwen4 grow to the reservation before the prefill keeps greedy logits bit-i
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     const grown = try Qwen4TestSlot.init(allocator, config.num_hidden_layers);
@@ -1796,7 +1797,7 @@ test "qwen4 MTP verify token values equal serial ticks without near-tie acquitta
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const prompt = [_]i32{ 248045, 846, 198, 7734, 264, 2716, 3255, 883, 264, 11952, 6618, 310, 5984, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271 };
     const prefix_len = if (std.c.getenv("QWEN4_TEST_PREFIX_TOKENS")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 0;
@@ -1882,7 +1883,7 @@ test "batched PLE defer engages at N=2 and matches eager at S=1 and S=4, with th
     try testing.expect(xfm.arch_state.qwen4.model != null);
     xfm.arch_state.qwen4.stream_f32 = true;
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     const ladder_default = xfm.arch_state.qwen4.decode_async_ladder;
@@ -1991,7 +1992,7 @@ test "qwen4 fixture: full prefill, chunked prefill + decode past the QSA budget 
     // random model's final logits are chaotic between any two bf16 renderings.
     xfm.arch_state.qwen4.stream_f32 = true;
     qwen4_forward.compileQwen4Hc(&xfm); // the served path: fused hyper-connection tails
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
 
     var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
@@ -2727,7 +2728,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const n_layers = config.num_hidden_layers;
 
@@ -2823,7 +2824,7 @@ test "deferred PLE at N rows: a failed row abandons every row's claim and leaves
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const n_layers = config.num_hidden_layers;
 
@@ -2975,7 +2976,7 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
     defer xfm.deinit();
     try testing.expect(xfm.arch_state.qwen4.model != null);
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const n_layers = config.num_hidden_layers;
 
@@ -3081,7 +3082,7 @@ test "qwen4 verify history row and cache identity, first-row layer identity, and
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     const Case = struct { what: []const u8, capture_layers: bool, capture_hidden: bool, width: c_int, prefix: usize, row_index: c_int };
     for ([_]Case{
@@ -3118,7 +3119,7 @@ test "qwen4 dense rows evaluated verification replay (QWEN4_VERIFY_BENCH)" {
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     for (cases.value.array.items) |case| {
         const name = case.object.get("name").?.string;

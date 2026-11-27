@@ -2813,7 +2813,10 @@ pub fn moeSwigluFusedWithShared(
     const rows: c_int = if (xsh.len == 1) 1 else xsh[0];
     const topk = @divExact(nslots, rows);
     const inter = tsh[2] * 16;
-    const prepared = preparedMidOn(hidden, inter, tsh[0], topk, rows, out_dtype) and mlx.mlx_array_dtype(x) == .bfloat16;
+    // The fused down kernel caches prepared[IDIM] in threadgroup memory (IDIM*2 bytes + 512 partial);
+    // past the 32 KB Apple threadgroup limit it cannot load, so take the prepared-mid arm (global middle).
+    const down_fused_fits = @as(u64, @intCast(inter)) * 2 + 512 <= 32768;
+    const prepared = (preparedMidOn(hidden, inter, tsh[0], topk, rows, out_dtype) or !down_fused_fits) and mlx.mlx_array_dtype(x) == .bfloat16;
     const group = decodeGroupFor(prepared, rows, nslots);
     // A one-row pair keeps preparing its own K span: the extra prepare dispatch costs it more than it saves.
     const inners = if (prepared and rows >= 2 and !pair_selfprep_for_test) blk: {
@@ -6472,23 +6475,23 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
 pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
-    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-    \\const uint first = uint(threadgroup_position_in_grid.y);
-    \\const uint split = uint(threadgroup_position_in_grid.z);
-    \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint lid = uint(thread_index_in_threadgroup);
-    \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
-    \\const uint tk0 = split * tiles_per_split;
-    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-    \\
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint split = uint(threadgroup_position_in_grid.z);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint lid = uint(thread_index_in_threadgroup);
+        \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
+        \\const uint tk0 = split * tiles_per_split;
+        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+        \\
     ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, pairPreparedGroupedBody));
 }
 
@@ -8959,4 +8962,42 @@ test "exl3 rate-granularity decode chain arms (SUSHI_EXL3_GRAN_UBENCH=1)" {
             std.debug.print("[gran] rows={d} {s}: {d:.2} us/step median, {d:.2} min, {d:.3} of served n32\n", .{ rows, a.name, med / per_step, lo / per_step, med / ref });
         }
     }
+}
+
+test "exl3 qwen35 E=1 served geometry truth: decode at 5120x17408 runs the prepared-mid arm no worse than composite" {
+    // The dense Qwen3.8-27B pack serves every MLP as ONE expert (E=1, topk=1)
+    // at hidden 5120 / inter 17408. The fused down kernel's prepared[IDIM]
+    // threadgroup plane cannot load at inter 17408 (2*17408+512 > 32 KB), so
+    // moeSwigluFusedWithShared's guard forces the prepared-mid arm — measured
+    // here against the f32 truth and the composite, at the served geometry.
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    try std.testing.expect(@as(u64, 17408) * 2 + 512 > 32768); // the guard must route decode through the prepared arm
+    for ([_]usize{ 1, 2 }) |rows| {
+        try bf16TruthCaseAnyArm(.{
+            .e = 1,
+            .hidden = 5120,
+            .inter = 17408,
+            .topk = 1,
+            .rows = rows,
+            .rate = .{ .n = 48 },
+            .dec = .{ .codebook = .mcg, .window = .w15 },
+            .seed = 7355,
+            .banks = SERVED_W12_BANKS,
+            .x_scale = 3,
+        }, 32, true);
+    }
+    // Prefill rides the GEMM arm, not the guard; still measure the served shape.
+    try bf16TruthCaseAnyArm(.{
+        .e = 1,
+        .hidden = 5120,
+        .inter = 17408,
+        .topk = 1,
+        .rows = 65,
+        .rate = .{ .n = 48 },
+        .dec = .{ .codebook = .mcg, .window = .w15 },
+        .seed = 7355,
+        .banks = SERVED_W12_BANKS,
+        .x_scale = 3,
+    }, 32, false);
 }

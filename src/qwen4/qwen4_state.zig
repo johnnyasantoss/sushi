@@ -1,6 +1,7 @@
 //! What a Flash-Next model owns beyond the trunk: the n-gram hash and table, the final hyper-connection mixer, the MTP
-//! head, the QSA scratch, the GDN constants and the persistent SSM group. It lives in `Trunk.arch_state.qwen4`
-//! (`arch/arch_state.zig`), loaded after the trunk's own weights and freed before them.
+//! head, the QSA scratch and the persistent SSM group. It lives in `Trunk.arch_state.qwen4`
+//! (`arch/arch_state.zig`), loaded after the trunk's own weights and freed before them; the shared GDN block's scratch
+//! is `Trunk.gdn_scratch` (`src/gdn.zig`).
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
@@ -40,14 +41,6 @@ pub const State = struct {
     mtp: ?qwen4_forward.Qwen4Mtp = null,
     /// Whose per-request state the head currently holds (`qwen4MtpActivate`).
     mtp_owner: ?*qwen4_forward.Qwen4MtpState = null,
-    /// GatedDeltaNet decode constants, built on first use: ones([dk]) for the parameter-free rms_norm, the bf16
-    /// scalars 1/dk and 1/sqrt(dk), and the f32 `rms_norm_eps` of the fused norm-gate kernel.
-    gdn_ones_w: ?mlx.mlx_array = null,
-    gdn_q_scale: ?mlx.mlx_array = null,
-    gdn_k_scale: ?mlx.mlx_array = null,
-    gdn_eps: ?mlx.mlx_array = null,
-    /// exp(-exp(A_log)·softplus(a+dt_bias)) as one kernel.
-    compiled_gdn_gate: ?mlx.mlx_closure = null,
     /// The hyper-connection elementwise tails, one kernel each: silu(down), mean(σ(up)·normed), 2σ(inject),
     /// stream + out·inj.
     compiled_hc_silu: ?mlx.mlx_closure = null,
@@ -92,7 +85,7 @@ pub const State = struct {
 
     pub fn compile(t: *Trunk, set: arch_state.CompileSet) void {
         if (!isLoaded(t)) return;
-        if (t.config.linear_num_key_heads > 0) qwen4_forward.compileGdnGate(t);
+        if (t.config.linear_num_key_heads > 0) @import("../gdn.zig").compileGdnGate(t);
         if (set == .all) qwen4_forward.compileQwen4Hc(t);
     }
 
@@ -118,7 +111,7 @@ pub const State = struct {
 
     /// Frees the compiled closures; the forward falls back to the unfused ops until they are compiled again.
     pub fn clearCompiled(self: *State) void {
-        const closures = .{ &self.compiled_gdn_gate, &self.compiled_hc_silu, &self.compiled_hc_mix, &self.compiled_hc_inj, &self.compiled_hc_write };
+        const closures = .{ &self.compiled_hc_silu, &self.compiled_hc_mix, &self.compiled_hc_inj, &self.compiled_hc_write };
         inline for (closures) |c| {
             if (c.*) |closure| _ = mlx.mlx_closure_free(closure);
             c.* = null;
@@ -137,10 +130,6 @@ pub const State = struct {
             self.model = null;
         }
         self.clearCompiled();
-        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps }) |a| {
-            if (a.*) |arr| _ = mlx.mlx_array_free(arr);
-            a.* = null;
-        }
         self.ssm_group.deinit();
     }
 };

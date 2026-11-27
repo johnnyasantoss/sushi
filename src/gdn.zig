@@ -1,18 +1,21 @@
-const trunk_mod = @import("../trunk.zig");
+//! The GatedDeltaNet (GDN) block shared by the linear-attention archs: the projections, the fused
+//! prework/recurrence/norm-gate kernels and their composed fallbacks, the per-model scratch on
+//! `Trunk.gdn_scratch`, and the numeric tests. No arch names here — an arch's forward calls
+//! `gatedDeltaNetProjected` and its state compiles the gate via `compileGdnGate`.
+const trunk_mod = @import("trunk.zig");
 const QsaCfgCache = trunk_mod.QsaCfgCache;
-const qwen4_forward = @import("qwen4_forward.zig");
-const qwen4_state = @import("qwen4_state.zig");
-const trunk_helpers_test = @import("../trunk_helpers_test.zig");
-const ssm_cache = @import("../ssm_cache.zig");
+const trunk_helpers_test = @import("trunk_helpers_test.zig");
+const ssm_cache = @import("ssm_cache.zig");
+const arch_state = @import("arch/arch_state.zig");
 const std = @import("std");
 const gdn_decode = @import("gdn_decode.zig");
-const mlx = @import("../mlx.zig");
-const log = @import("../log.zig");
-const trunk_stq = @import("../trunk_stq.zig");
-const bindLinears = @import("../layer_weights.zig").bindLinears;
+const mlx = @import("mlx.zig");
+const log = @import("log.zig");
+const trunk_stq = @import("trunk_stq.zig");
+const bindLinears = @import("layer_weights.zig").bindLinears;
 const sushi_exl3 = @import("sushi_exl3");
 const testing = std.testing;
-const test_support = @import("../test_support.zig");
+const test_support = @import("test_support.zig");
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
@@ -30,15 +33,76 @@ const PREFILL_EVAL_MIN_SEQ = Trunk.PREFILL_EVAL_MIN_SEQ;
 const bf16Scalar = trunk_mod.bf16Scalar;
 const compactConvStateEnabled = trunk_mod.compactConvStateEnabled;
 const conv1dExpectBitEqual = trunk_helpers_test.conv1dExpectBitEqual;
-const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const getGdnKernel = trunk_mod.getGdnKernel;
 const getGdnKernelFor = trunk_mod.getGdnKernelFor;
 const materializedOwnedCopy = trunk_mod.materializedOwnedCopy;
-const qwen4Standin = qwen4_forward.qwen4Standin;
 const ssmFreeSpecCapture = trunk_mod.ssmFreeSpecCapture;
 const ssmRollbackFromCapture = trunk_mod.ssmRollbackFromCapture;
 const standinRef = trunk_mod.standinRef;
 const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
+
+/// GDN-only per-model state, shared by every linear-attention arch on
+/// `Trunk.gdn_scratch`: the decode constants (lazily built on first use) and
+/// the compiled gate closure. Freed by the trunk's deinit; a `clearCompiled`
+/// drops the closure alone (the forward falls back to the unfused ops).
+pub const Scratch = struct {
+    q_scale: ?mlx.mlx_array = null,
+    k_scale: ?mlx.mlx_array = null,
+    /// The f32 `rms_norm_eps` of the fused norm-gate kernel.
+    eps: ?mlx.mlx_array = null,
+    /// ones([dk]) for the parameter-free rms_norm (mlx-c requires a non-empty weight).
+    ones_w: ?mlx.mlx_array = null,
+    /// exp(-exp(A_log)·softplus(a+dt_bias)) as one kernel, set by `compileGdnGate`.
+    compiled_gate: ?mlx.mlx_closure = null,
+};
+
+/// Compile the GDN gating chain (astype→exp→add→astype→exp→log1p→
+/// multiply→negative→exp→astype, ~10 dispatches) into one fused kernel, at the dtype
+/// `config.gdnGateDtype()` holds when the first call traces it.
+/// shapeless=true: pure elementwise chain, same trace for any [B,S,Hv].
+pub fn compileGdnGate(self: *Trunk) void {
+    const raw_closure = mlx.mlx_closure_new_func_payload(
+        &gdnGateClosureCallback,
+        @ptrCast(self),
+        null,
+    );
+    var compiled = mlx.mlx_closure{ .ctx = null };
+    const rc = mlx.mlx_compile(&compiled, raw_closure, true);
+    _ = mlx.mlx_closure_free(raw_closure);
+    if (rc == 0 and compiled.ctx != null) {
+        self.gdn_scratch.compiled_gate = compiled;
+        log.info("GDN gate compiled (kernel fusion enabled), g {s}\n", .{@tagName(self.config.gdnGateDtype())});
+    }
+}
+
+pub fn gdnGateClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const self: *Trunk = @ptrCast(@alignCast(payload.?));
+    var A_log = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&A_log, input, 0) != 0) return -1;
+    defer _ = mlx.mlx_array_free(A_log);
+    var a = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&a, input, 1) != 0) return -1;
+    defer _ = mlx.mlx_array_free(a);
+    var dt_bias = mlx.mlx_array_new();
+    if (mlx.mlx_vector_array_get(&dt_bias, input, 2) != 0) return -1;
+    defer _ = mlx.mlx_array_free(dt_bias);
+
+    const g = gdnGateChain(A_log, a, dt_bias, self.config.gdnGateDtype(), self.s) catch return -1;
+    const out_arr = [_]mlx.mlx_array{g};
+    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
+    _ = mlx.mlx_array_free(g);
+    return 0;
+}
+
+/// Frees the per-model GDN state; called by the trunk's deinit.
+pub fn deinitScratch(self: *Trunk) void {
+    inline for (.{ &self.gdn_scratch.ones_w, &self.gdn_scratch.q_scale, &self.gdn_scratch.k_scale, &self.gdn_scratch.eps }) |a| {
+        if (a.*) |arr| _ = mlx.mlx_array_free(arr);
+        a.* = null;
+    }
+    if (self.gdn_scratch.compiled_gate) |closure| _ = mlx.mlx_closure_free(closure);
+    self.gdn_scratch.compiled_gate = null;
+}
 
 
 
@@ -47,8 +111,8 @@ pub fn getGdnKernelSeq(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
 }
 
 // ── GatedDeltaNet blocked-seq PREFILL kernel ──
-// Port of oMLX's `gated_delta_blocked_seq` (custom_kernels/qwen35_prefill/
-// gdn.py, Apache-2.0, oMLX by jundot — keep this provenance chain). Same
+// Port of oMLX's `gated_delta_blocked_seq` (oMLX qwen35_prefill,
+// Apache-2.0, oMLX by jundot — keep this provenance chain). Same
 // EXACT recurrence as GDN_KERNEL_SOURCE — no chunked/WY reformulation —
 // restructured for Apple-GPU efficiency: k/q/v staged into threadgroup
 // memory in TB-token blocks with coalesced cooperative loads (the stock
@@ -267,10 +331,20 @@ fn getGdnKernelBlocked(tb: u32) !mlx.mlx_fast_metal_kernel {
 
 pub const GdnRoute = enum { stock, blocked, pipelined };
 
-var gdn_pipelined_cached: ?mlx.mlx_fast_metal_kernel = null;
+pub var gdn_pipelined_cached: ?mlx.mlx_fast_metal_kernel = null;
 
-fn gdnPipelinedEnabled(model_type: []const u8) bool {
-    return verifyQmmNaxAvailable() and std.mem.eql(u8, model_type, "qwen4_exp");
+/// The NAX pipelined prefill kernel binds per-arch geometry facts (Hv 48) the
+/// eligibility gate cannot check, so it engages only for an arch whose config
+/// says its long-context mechanisms are on (`long_ctx_gated`), set by
+/// `gdnSetPipelinedArch` at that arch's load.
+var gdn_pipelined_arch: bool = false;
+
+pub fn gdnSetPipelinedArch(on: bool) void {
+    gdn_pipelined_arch = on;
+}
+
+fn gdnPipelinedEnabled() bool {
+    return verifyQmmNaxAvailable() and gdn_pipelined_arch;
 }
 
 fn getGdnKernelPipelined() !mlx.mlx_fast_metal_kernel {
@@ -281,7 +355,7 @@ fn getGdnKernelPipelined() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("gated_delta_pipelined_tb12", in_vec, out_vec, @embedFile("../kernels/gdn_pipelined.metal"), "", true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("gated_delta_pipelined_tb12", in_vec, out_vec, @embedFile("gdn_pipelined.metal"), "", true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     gdn_pipelined_cached = kernel;
     return kernel;
@@ -316,10 +390,10 @@ pub fn gdnSetGrid(config: mlx.mlx_fast_metal_kernel_config, route: GdnRoute, dv:
 
 const GdnPrefillRoute = struct { route: GdnRoute, tb: u32 = 0 };
 
-pub fn gdnPrefillRoute(model_type: []const u8, seq_len: c_int, dk: c_int, dv: c_int, num_k_heads: c_int, num_v_heads: c_int, vector_gate: bool, in_itemsize: usize) GdnPrefillRoute {
+pub fn gdnPrefillRoute(long_ctx: bool, seq_len: c_int, dk: c_int, dv: c_int, num_k_heads: c_int, num_v_heads: c_int, vector_gate: bool, in_itemsize: usize) GdnPrefillRoute {
     if (vector_gate or !gdnBlockedEnabled() or !gdnBlockedEligible(seq_len, dk, dv, num_k_heads, num_v_heads)) return .{ .route = .stock };
     const tb = gdnBlockTFor(GDN_BLOCK_T, dk, in_itemsize) orelse return .{ .route = .stock };
-    return .{ .route = if (gdnPipelinedEnabled(model_type)) .pipelined else .blocked, .tb = tb };
+    return .{ .route = if (long_ctx and gdnPipelinedEnabled()) .pipelined else .blocked, .tb = tb };
 }
 
 pub var gdn_batched_logged: bool = false;
@@ -505,7 +579,18 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
     return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse (seq_len == 2));
 }
 
-pub var gdn_check_env: ?bool = null;
+/// Armed by the serving arch from its own `*_GDN_CHECK` env: runs the composed
+/// prework beside the fused kernels and logs per-component max |diff| (diagnostic).
+pub var gdn_check_on: bool = false;
+
+pub fn gdnCheckDiagOn(on: bool) void {
+    gdn_check_on = on;
+}
+
+/// Set by the serving arch when a stand-in ablation (`<ARCH>_STANDIN=gdn_recur`)
+/// replaces the recurrence: the fused decode/verify-recurrence arm declines so
+/// the ablation covers the recurrence too.
+pub var gdn_standin_recur: bool = false;
 
 /// `gdn_decode.step` + the norm-gate in place of prework -> recurrence -> norm-gate, so it
 /// needs both of that chain's fusions.
@@ -554,7 +639,7 @@ pub var gdn_prefill_engaged = false;
 pub var gdn_state_f32_logged = false;
 
 pub fn gdnPrefillFusedFor(seq: c_int, batch: c_int) bool {
-    if (seq < 17 or batch < 1 or batch > 2 or seq > @divTrunc(@import("../hc_prefill.zig").max_seq, batch)) return false;
+    if (seq < 17 or batch < 1 or batch > 2 or seq > @divTrunc(@import("hc_prefill.zig").max_seq, batch)) return false;
     return gdn_prefill_fused_override orelse true;
 }
 
@@ -638,7 +723,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     const kernel = try getGdnPreworkKernel();
     const seq_arr = try mlx.newInt(in.seq);
     defer _ = mlx.mlx_array_free(seq_arr);
-    const inputs_arr = [_]mlx.mlx_array{ in.qkv, in.conv_state, in.conv_w, in.q_scale, in.k_scale, in.b, in.a, in.A_log, in.dt_bias, if (in.seq >= 17) try @import("../hc_prefill.zig").sigmoidTable(s) else in.qkv, seq_arr };
+    const inputs_arr = [_]mlx.mlx_array{ in.qkv, in.conv_state, in.conv_w, in.q_scale, in.k_scale, in.b, in.a, in.A_log, in.dt_bias, if (in.seq >= 17) try @import("hc_prefill.zig").sigmoidTable(s) else in.qkv, seq_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
@@ -697,7 +782,7 @@ pub const GDN_NORMGATE_SOURCE =
     \\    T sig;
     \\    if (TAB) sig = sigtab[as_type<ushort>(zv)];
     \\    else { T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); sig = zv < T(0) ? sy : T(1) - sy; }
-    \\    // swish gate: silu(z) * normed (qwen3.5); sigmoid gate: normed * sigmoid(z) (qwen4_exp, KDA)
+    \\    // swish gate: silu(z) * normed; sigmoid gate: normed * sigmoid(z) (KDA)
     \\    out[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
     \\}
 ;
@@ -731,7 +816,7 @@ pub fn gdnNormGateFused(
     z_stride: c_int,
     norm_w: mlx.mlx_array, // [Dv] bf16
     eps: mlx.mlx_array, // 0-dim f32
-    swish: bool, // true: silu(z) * y (qwen3.5); false: y * sigmoid(z) (qwen4_exp, KDA)
+    swish: bool, // true: silu(z) * y; false: y * sigmoid(z) (KDA)
     hv: c_int,
     dv: c_int,
     batch: c_int,
@@ -776,7 +861,7 @@ pub fn gdnNormGateFused(
         break :blk config;
     };
     const kernel = try getGdnNormGateKernel();
-    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps, if (seq >= 17) try @import("../hc_prefill.zig").sigmoidTable(s) else y };
+    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps, if (seq >= 17) try @import("hc_prefill.zig").sigmoidTable(s) else y };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
@@ -1336,11 +1421,11 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    qwen4_forward.compileGdnGate(&xfm);
-    defer if (xfm.arch_state.qwen4.compiled_gdn_gate) |closure| {
+    compileGdnGate(&xfm);
+    defer if (xfm.gdn_scratch.compiled_gate) |closure| {
         _ = mlx.mlx_closure_free(closure);
     };
-    try testing.expect(xfm.arch_state.qwen4.compiled_gdn_gate != null);
+    try testing.expect(xfm.gdn_scratch.compiled_gate != null);
     var prng = std.Random.DefaultPrng.init(0x6D1);
     const rnd = prng.random();
 
@@ -1652,7 +1737,7 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
         gdn_prefill_fused_override = false;
         try std.testing.expect((try gdnPreworkFused(s, args)) == null);
         gdn_prefill_fused_override = true;
-        args.seq = @import("../hc_prefill.zig").max_seq + 1;
+        args.seq = @import("hc_prefill.zig").max_seq + 1;
         try std.testing.expect((try gdnPreworkFused(s, args)) == null);
         args.seq = 17;
         args.batch = 3;
@@ -2196,7 +2281,7 @@ fn gdnRecurLayerCase(wide: bool, proj: GdnProjections) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps }) |p| {
+    defer inline for (.{ &xfm.gdn_scratch.q_scale, &xfm.gdn_scratch.k_scale, &xfm.gdn_scratch.eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     // The served geometry (Hk 16, Hv 48, 128-wide heads, sigmoid out gate) over a narrow hidden.
@@ -2279,8 +2364,13 @@ fn gdnRecurLayerCase(wide: bool, proj: GdnProjections) !void {
         _ = mlx.mlx_array_free(e.ssm_state);
     };
 
-    // The widest verify the engine plans for this trunk, where every row still has its decode tick's bits.
-    const rows_max = qwen4_state.Ctx.verifyRowsMax(&xfm.config) orelse gdn_decode.MAX_SEQ;
+    // The widest verify the engine plans for this trunk, where every row still has its decode tick's bits:
+    // a trellis trunk's linears keep a row's one-row arm only to `project_rows.rowsMax` rows (up to the MTP
+    // verify depth), past which they take the sorted GEMM; an affine trunk's, at every width. The arch
+    // dispatcher answers for a tagged config; the synthetic test trunk answers the same fact from its
+    // trunk quant directly.
+    const rows_max: usize = arch_state.verifyRowsMax(&xfm.config) orelse
+        (if (xfm.config.trunk_quant == null) @as(usize, @intCast(gdn_decode.MAX_SEQ)) else @min(@as(usize, @import("mtp.zig").MAX_DEPTH + 1), @as(usize, @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true })))));
     const widest: c_int = @min(gdn_decode.MAX_SEQ, @as(c_int, @intCast(rows_max)));
     var seq: c_int = 1;
     while (seq <= widest) : (seq += 1) {
@@ -2455,7 +2545,7 @@ fn gdnDecayCase(state_f32: bool) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps, &xfm.arch_state.qwen4.gdn_ones_w }) |p| {
+    defer inline for (.{ &xfm.gdn_scratch.q_scale, &xfm.gdn_scratch.k_scale, &xfm.gdn_scratch.eps, &xfm.gdn_scratch.ones_w }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const hk: c_int = 2;
@@ -2732,15 +2822,15 @@ pub fn gatedDeltaNetProjected(
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
     // requires a non-empty weight) are cached on the Trunk — they
     // used to be rebuilt every layer every decode step.
-    if (self.arch_state.qwen4.gdn_q_scale == null) {
+    if (self.gdn_scratch.q_scale == null) {
         const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
         const q = try bf16Scalar(inv_scale, self.s);
         errdefer _ = mlx.mlx_array_free(q);
-        self.arch_state.qwen4.gdn_k_scale = try bf16Scalar(@sqrt(inv_scale), self.s);
-        self.arch_state.qwen4.gdn_q_scale = q;
+        self.gdn_scratch.k_scale = try bf16Scalar(@sqrt(inv_scale), self.s);
+        self.gdn_scratch.q_scale = q;
     }
-    const inv_scale_sq = self.arch_state.qwen4.gdn_q_scale.?;
-    const inv_sqrt_sc = self.arch_state.qwen4.gdn_k_scale.?;
+    const inv_scale_sq = self.gdn_scratch.q_scale.?;
+    const inv_sqrt_sc = self.gdn_scratch.k_scale.?;
 
     // A restored state continues in the width this load stores.
     const state_dtype = cfg.gdnStateDtype();
@@ -2756,8 +2846,8 @@ pub fn gatedDeltaNetProjected(
     // at decode (S=1) and capturing verify widths (S 2..8); the chain below otherwise.
     if (batch == 1 and (projected == null or !self.spec_capture_ssm) and kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
         ssm.ssm_state.ctx != null and (if (self.spec_capture_ssm) seq_len >= 2 else seq_len == 1) and
-        !cfg.kda_vector_gate and !qwen4Standin().gdn_recur and
-        !diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK") and gdnDecodeRecurEnabled())
+        !cfg.kda_vector_gate and !gdn_standin_recur and
+        !gdn_check_on and gdnDecodeRecurEnabled())
     recur: {
         const geo = gdn_decode.Geometry{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv };
         const inputs = gdn_decode.Inputs{
@@ -2773,9 +2863,9 @@ pub fn gatedDeltaNetProjected(
             .k_scale = inv_sqrt_sc,
             .gate_dtype = cfg.gdnGateDtype(),
         };
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
+        if (self.gdn_scratch.eps == null) self.gdn_scratch.eps = try mlx.newFloat(cfg.rms_norm_eps);
         if (self.spec_capture_ssm and gdnVerifyFoldFor(seq_len)) {
-            if (try gdn_decode.stepFold(geo, seq_len, inputs, z_proj, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
+            if (try gdn_decode.stepFold(geo, seq_len, inputs, z_proj, la.norm_w, self.gdn_scratch.eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
                 var f = result;
                 defer f.deinit();
                 if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
@@ -2800,8 +2890,8 @@ pub fn gatedDeltaNetProjected(
         }
         var r = (try gdn_decode.step(geo, seq_len, inputs, false, self.s)) orelse break :recur;
         defer r.deinit();
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, 1, seq_len)) orelse break :recur;
+        if (self.gdn_scratch.eps == null) self.gdn_scratch.eps = try mlx.newFloat(cfg.rms_norm_eps);
+        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_scratch.eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, 1, seq_len)) orelse break :recur;
         defer _ = mlx.mlx_array_free(flat);
         if (self.spec_capture_ssm) {
             // Rollback slices the conv INPUT, as the chain stashes it.
@@ -2902,7 +2992,7 @@ pub fn gatedDeltaNetProjected(
             if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
             ssm.spec_conv_input = conv_input;
         }
-        if (diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK")) gdnCheckFused(self, la, qkv, incoming_conv, b_proj, a_proj, &pre, layer_idx, num_k_heads, num_v_heads, dk, dv, batch, seq_len) catch |e| log.warn("[gdn-check] failed: {s}\n", .{@errorName(e)});
+        if (gdn_check_on) gdnCheckFused(self, la, qkv, incoming_conv, b_proj, a_proj, &pre, layer_idx, num_k_heads, num_v_heads, dk, dv, batch, seq_len) catch |e| log.warn("[gdn-check] failed: {s}\n", .{@errorName(e)});
         _ = mlx.mlx_array_free(ssm.conv_state);
         ssm.conv_state = pre.conv_state;
         ssm.initialized = true;
@@ -2971,13 +3061,13 @@ pub fn gatedDeltaNetProjected(
         try mlx.check(mlx.mlx_reshape(&v_heads, v_flat, &v_shape, 4, self.s));
 
         // Q/K normalization: q = (1/dk) * rms_norm(q, null), k = (1/sqrt(dk)) * rms_norm(k, null)
-        if (self.arch_state.qwen4.gdn_ones_w == null) {
+        if (self.gdn_scratch.ones_w == null) {
             const ones_shape = [_]c_int{dk};
             var w = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
-            self.arch_state.qwen4.gdn_ones_w = w;
+            self.gdn_scratch.ones_w = w;
         }
-        const ones_w = self.arch_state.qwen4.gdn_ones_w.?;
+        const ones_w = self.gdn_scratch.ones_w.?;
 
         var q_norm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_norm);
@@ -3109,7 +3199,7 @@ pub fn gatedDeltaNetProjected(
         // The blocked kernel reads a PER-HEAD gate; a per-channel (KDA)
         // gate is a different indexing contract, so it declines outright
         // rather than silently reading the wrong element.
-        const prefill = gdnPrefillRoute(cfg.model_type, seq_len, dk, dv, num_k_heads, num_v_heads, vector_gate, gdn_in_itemsize);
+        const prefill = gdnPrefillRoute(cfg.longCtxGated(), seq_len, dk, dv, num_k_heads, num_v_heads, vector_gate, gdn_in_itemsize);
         try gdnSetGrid(config, prefill.route, dv, num_v_heads, batch);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
@@ -3126,7 +3216,7 @@ pub fn gatedDeltaNetProjected(
         const gdn_kernel = try gdnRouteKernel(prefill.route, prefill.tb, vector_gate);
         var outputs_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outputs_vec);
-        if (qwen4Standin().gdn_recur) {
+        if (gdn_standin_recur) {
             _ = mlx.mlx_array_free(y_bthd);
             y_bthd = try standinRef(v_heads);
         } else {
@@ -3145,8 +3235,8 @@ pub fn gatedDeltaNetProjected(
     // Fused epilogue: rms_norm(y) * silu(z) straight to the flat
     // out_proj input (decode/verify widths, per-head swish gate archs).
     if (fused_prework) {
-        if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
-        if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, batch, seq_len)) |flat| {
+        if (self.gdn_scratch.eps == null) self.gdn_scratch.eps = try mlx.newFloat(cfg.rms_norm_eps);
+        if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.gdn_scratch.eps.?, !cfg.kda_sigmoid_out_gate, num_v_heads, dv, batch, seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
             return if (skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
         }
@@ -3275,17 +3365,17 @@ pub fn conv1dWithCache(
     return conv_out;
 }
 
-/// QWEN4_GDN_CHECK=1: run the composed prework beside the fused kernel
+/// When the serving arch arms the GDN check diag: run the composed prework beside the fused kernel
 /// and log per-component max |diff| (diagnostic).
 pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_array, old_state: mlx.mlx_array, b_proj: mlx.mlx_array, a_proj: mlx.mlx_array, pre: *const GdnPrework, layer_idx: usize, hk: c_int, hv: c_int, dk: c_int, dv: c_int, batch: c_int, seq: c_int) !void {
     const s = self.s;
     const key_dim = hk * dk;
     const value_dim = hv * dv;
     const c_dim = key_dim * 2 + value_dim;
-    if (self.arch_state.qwen4.gdn_ones_w == null) {
+    if (self.gdn_scratch.ones_w == null) {
         var w = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&w, &[_]c_int{dk}, 1, .bfloat16, s));
-        self.arch_state.qwen4.gdn_ones_w = w;
+        self.gdn_scratch.ones_w = w;
     }
     var conv_input = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(conv_input);
@@ -3313,7 +3403,7 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
     const dv_ = try attn256MaxDiff(pre.v, v_heads, s);
     var dq: f32 = 0;
     var dk_: f32 = 0;
-    inline for (.{ .{ @as(c_int, 0), key_dim, self.arch_state.qwen4.gdn_q_scale.?, pre.q, &dq }, .{ key_dim, key_dim * 2, self.arch_state.qwen4.gdn_k_scale.?, pre.k, &dk_ } }) |case| {
+    inline for (.{ .{ @as(c_int, 0), key_dim, self.gdn_scratch.q_scale.?, pre.q, &dq }, .{ key_dim, key_dim * 2, self.gdn_scratch.k_scale.?, pre.k, &dk_ } }) |case| {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_slice(&flat, conv_out, &[_]c_int{ 0, 0, case[0] }, 3, &[_]c_int{ batch, seq, case[1] }, 3, &strides3, 3, s));
@@ -3322,7 +3412,7 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
         try mlx.check(mlx.mlx_reshape(&heads, flat, &[_]c_int{ batch, seq, hk, dk }, 4, s));
         var nrm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(nrm);
-        try mlx.check(mlx.mlx_fast_rms_norm(&nrm, heads, self.arch_state.qwen4.gdn_ones_w.?, 1e-6, s));
+        try mlx.check(mlx.mlx_fast_rms_norm(&nrm, heads, self.gdn_scratch.ones_w.?, 1e-6, s));
         var scaled = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(scaled);
         try mlx.check(mlx.mlx_multiply(&scaled, nrm, case[2], s));
@@ -3342,7 +3432,7 @@ pub fn gdnCheckFused(self: *Trunk, la: *const LinearAttnWeights, qkv: mlx.mlx_ar
 /// Apply the compiled GDN gate closure if available, else the raw chain.
 /// Returns owned g (`config.gdnGateDtype()`, shape of `a`).
 pub fn computeGdnGate(self: *const Trunk, A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_array) !mlx.mlx_array {
-    if (self.arch_state.qwen4.compiled_gdn_gate) |compiled| {
+    if (self.gdn_scratch.compiled_gate) |compiled| {
         const in_arr = [_]mlx.mlx_array{ A_log, a, dt_bias };
         const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 3);
         defer _ = mlx.mlx_vector_array_free(in_vec);
@@ -3641,25 +3731,25 @@ test "GDN vectorized-gate kernel: a per-channel gate that is UNIFORM per head eq
     try testing.expectEqual(@as(f32, 0), seq_diff);
 }
 
-test "GDN pipelined route: NAX Qwen default, eligibility" {
+test "GDN pipelined route: long-context arch default, eligibility" {
     const saved_blocked = gdn_blocked_override;
     defer gdn_blocked_override = saved_blocked;
+    defer gdnSetPipelinedArch(true);
     var matrix = @import("sushi_exl3").device.forceMatrix(true);
     defer matrix.end();
     gdn_blocked_override = true;
-    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
-    for ([_][]const u8{ "mimo_v2", "glm5_next", "not_a_served_arch" }) |model_type| {
-        try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(model_type, 64, 128, 128, 2, 4, false, 2).route);
-    }
-    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
+    gdnSetPipelinedArch(true);
+    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 2).route);
+    try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(false, 64, 128, 128, 2, 4, false, 2).route);
+    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 2).route);
     matrix.end();
     matrix = @import("sushi_exl3").device.forceMatrix(false);
-    try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
+    try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 2).route);
     matrix.end();
     matrix = @import("sushi_exl3").device.forceMatrix(true);
-    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
+    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 2).route);
     for ([_]c_int{ 1, 2, 8, 63 }) |seq_len| {
-        try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute("qwen4_exp", seq_len, 128, 128, 2, 4, false, 2).route);
+        try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute(true, seq_len, 128, 128, 2, 4, false, 2).route);
     }
     const shapes = [_][4]c_int{
         .{ 64, 128, 2, 4 },
@@ -3669,15 +3759,15 @@ test "GDN pipelined route: NAX Qwen default, eligibility" {
         .{ 128, 128, 3, 4 },
     };
     for (shapes) |shape| {
-        try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute("qwen4_exp", 64, shape[0], shape[1], shape[2], shape[3], false, 2).route);
+        try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute(true, 64, shape[0], shape[1], shape[2], shape[3], false, 2).route);
     }
-    try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, true, 2).route);
-    try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 16).route);
-    const fp32 = gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 4);
+    try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute(true, 64, 128, 128, 2, 4, true, 2).route);
+    try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 16).route);
+    const fp32 = gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 4);
     try testing.expectEqual(GdnRoute.pipelined, fp32.route);
     try testing.expectEqual(@as(u32, 16), fp32.tb);
     gdn_blocked_override = false;
-    try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
+    try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute(true, 64, 128, 128, 2, 4, false, 2).route);
 }
 
 test "GDN blocked-seq and pipelined kernels: no worse than stock vs f64 ground truth (T/GQA/Dv/TB sweep)" {
@@ -3920,7 +4010,7 @@ test "gdn state f32: prefill, decode, a restored bf16 state and verify capture a
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps, &xfm.arch_state.qwen4.gdn_ones_w }) |p| {
+    defer inline for (.{ &xfm.gdn_scratch.q_scale, &xfm.gdn_scratch.k_scale, &xfm.gdn_scratch.eps, &xfm.gdn_scratch.ones_w }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const hk: c_int = 2;
@@ -4083,11 +4173,11 @@ test "gdn gate at f32: compiled closure, graph chain and prework kernel agree fa
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    qwen4_forward.compileGdnGate(&xfm);
-    defer if (xfm.arch_state.qwen4.compiled_gdn_gate) |closure| {
+    compileGdnGate(&xfm);
+    defer if (xfm.gdn_scratch.compiled_gate) |closure| {
         _ = mlx.mlx_closure_free(closure);
     };
-    try testing.expect(xfm.arch_state.qwen4.compiled_gdn_gate != null);
+    try testing.expect(xfm.gdn_scratch.compiled_gate != null);
     var prng = std.Random.DefaultPrng.init(0x6A7F);
     const rnd = prng.random();
     const hk: c_int = 2;

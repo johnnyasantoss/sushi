@@ -535,6 +535,11 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.moe_intermediate_size = c.moe_inter;
     config.first_k_dense_replace = 0;
     config.rms_norm_eps = c.eps;
+    // DeepSeek norms are PLAIN RMSNorm (weight stores γ directly, init 1), and the
+    // arch loads its own weights (initModuleShell + dsv41_model) — it never reaches
+    // initTrunk's zero-centered fold. Pin the generic default off so the flag can
+    // never fold (1 + w) into a plain γ if a load path ever goes generic.
+    config.norm_has_offset = false;
     config.has_vision = c.vision != null;
     if (c.vision) |v| {
         // The shared ViT geometry the media bills read.

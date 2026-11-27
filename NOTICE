@@ -263,7 +263,7 @@ Used in sushi (`src/trunk.zig`):
   * The GatedDeltaNet blocked-sequence prefill kernel, ported from
     `custom_kernels/qwen35_prefill/gdn.py` (`gated_delta_blocked_seq`).
   * The software-pipelined GatedDeltaNet prefill kernel in
-    `src/kernels/gdn_pipelined.metal`, from `_pipelined_source(12)` in
+    `src/gdn_pipelined.metal`, from `_pipelined_source(12)` in
     `omlx/custom_kernels/qwen35_prefill/gdn.py` at 730bd6a (oMLX #4006),
     via Samuel Reed (@STRML), mlx-serve #641. State and output accesses
     are generic over StT and OutT to retain sushi's bf16 state contract.
@@ -333,14 +333,14 @@ Ported after the 2026-09-17 detach; each site names its upstream pull request:
     capped at 8, the qwen4 head only, both rounds priced from sushi's own MTP
     cost source, an ordinary match must agree past the start of a line, and
     no lookup under a forced MTP depth.
-  * The fused GatedDeltaNet decode step (`src/qwen4/gdn_decode.zig`): the GDN
+  * The fused GatedDeltaNet decode step (`src/gdn_decode.zig`): the GDN
     prework and recurrence in one dispatch, David Dalcu's K1 kernel (mlx-serve
     27407892 and 89eeb249), and its verify-width variant with the host plumbing
     from mlx-serve #517 by Samuel Reed (@STRML). Modifications: the kernels emit
     the bf16 output, state and capture buffers of sushi's own chain and carry
     each stored capture state to the next token as sushi's capture kernel does;
     the Hadamard norm-gate-rotate kernel is not ported.
-  * GDN verify norm-gate and rollback-history folding (`src/qwen4/gdn_decode.zig`,
+  * GDN verify norm-gate and rollback-history folding (`src/gdn_decode.zig`,
     `src/trunk.zig`, `src/mlx.zig`), from mlx-serve #558 by Samuel Reed
     (@STRML). Modifications: bf16-only with sushi's per-token state rounding;
     the pipeline probe uses independent dummy inputs to preserve deferred PLE,

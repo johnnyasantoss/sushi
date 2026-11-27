@@ -632,8 +632,7 @@ const Writer = struct {
             const tokens = ids.len / self.cfg.top_k;
             if (ids.len % self.cfg.top_k != 0 or try dsv41.fileSize(self.a, rf.path) != tokens * g.latent * rf.itemsize) return error.CaptureRowsMismatch;
             x = try dsv41.fileArray(self.a, rf.path, tokens, g.latent, rf.dtype, rf.itemsize);
-            rh = try hessians.RowsHessians.init(self.a, self.s, self.src, layer, false, geom, x.?, ids, self.cfg.top_k);
-            rh.?.arch = .hy_v4_flash;
+            rh = try hessians.RowsHessians.init(self.a, self.s, self.src, layer, false, .hy_v4_flash, geom, x.?, ids, self.cfg.top_k);
             rh.?.limit = self.cfg.swiglu_limit;
         }
         const provenance = [_][2][]const u8{

@@ -140,6 +140,8 @@ test "every arch declares a product name and at least one pack" {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         const p = registry.Mod(t).packs;
         try std.testing.expect(p.product.len > 0);
+        // qwen35 (dense Qwen3.8-27B) is converted locally and publishes no beamster pack.
+        if (comptime std.mem.eql(u8, @tagName(t), "qwen35")) continue;
         try std.testing.expect(p.aliases.len > 0);
     }
 }

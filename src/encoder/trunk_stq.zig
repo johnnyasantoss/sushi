@@ -173,7 +173,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, cap: *captur
     if (try source.identifySourceDir(allocator, io, src_dir) != .qwen4_exp) return error.ArchitectureNotConvertible;
     const source_config = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20));
     defer allocator.free(source_config);
-    const geom = try driver.readGeometry(allocator, source_config, cap.src);
+    const geom = try driver.readGeometry(allocator, source_config, .qwen4_exp, cap.src);
 
     var base = try cwd.openDir(io, opts.base_dir, .{ .iterate = true });
     defer base.close(io);
@@ -239,6 +239,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, cap: *captur
     var k_buf: [16]u8 = undefined;
     const c = cap.calibrator();
     try c.prepare(c.ctx, .{
+        .arch = .qwen4_exp,
         .pack_dir = out,
         .pack_abs = out_abs,
         .source_dir_abs = opts.model_dir,

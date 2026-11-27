@@ -106,9 +106,16 @@ pub const Trunk = struct {
 
 const ngram_marker = ".ple.ple_embedding.ngram_embedding.shard_";
 
-pub fn qwenIsExpertOrNgram(key: []const u8) bool {
-    return std.mem.indexOf(u8, key, ".mlp.experts.") != null or std.mem.indexOf(u8, key, ngram_marker) != null;
+pub fn qwenIsExpertOrNgram(arch: source.Arch, key: []const u8) bool {
+    if (std.mem.indexOf(u8, key, ".mlp.experts.") != null or std.mem.indexOf(u8, key, ngram_marker) != null) return true;
+    return arch == .qwen3_5 and source.qwen35IsDenseExpert(key);
 }
+
+pub const TrunkPlan = struct {
+    arch: source.Arch,
+    layers: u32 = 0,
+    hidden: usize = 0,
+};
 
 pub fn qwenServedName(buf: []u8, key: []const u8) ![]const u8 {
     const map = [_][2][]const u8{
@@ -180,6 +187,7 @@ pub fn writeQwenTrunk(
     io: std.Io,
     dir: std.Io.Dir,
     src: *const source.SafetensorsSource,
+    plan: TrunkPlan,
     trunk_bits: u32,
     trunk_group: u32,
     perms: []const ?[]const u32,
@@ -201,11 +209,12 @@ pub fn writeQwenTrunk(
     var file_buf: [64]u8 = undefined;
 
     for (keys) |key| {
-        if (qwenIsExpertOrNgram(key)) continue;
+        if (plan.arch == .qwen3_5 and std.mem.startsWith(u8, key, "mtp.")) continue;
+        if (qwenIsExpertOrNgram(plan.arch, key)) continue;
         var name_buf: [256]u8 = undefined;
         const served = try qwenServedName(&name_buf, key);
         const loc = src.tensors.get(key).?;
-        const action = source.trunkSpecForTensor(.qwen4_exp, key, loc.dtype, loc.shape, trunk_bits, trunk_group);
+        const action = source.trunkSpecForTensor(plan.arch, key, loc.dtype, loc.shape, trunk_bits, trunk_group);
         const nbytes = loc.end - loc.start;
         const raw = try allocator.alloc(u8, nbytes);
         defer allocator.free(raw);
@@ -282,6 +291,24 @@ pub fn writeQwenTrunk(
             for (pending.items) |p| allocator.free(p);
             pending.clearRetainingCapacity();
             shard_no += 1;
+        }
+    }
+    if (plan.arch == .qwen3_5) {
+        // The dense source has no router: every layer's E=1 bank gets a synthesized
+        // [1, hidden] zeros router, whose shape alone the engine reads as the expert count.
+        var router: u32 = 0;
+        while (router < plan.layers) : (router += 1) {
+            var nb: [256]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "language_model.model.layers.{d}.mlp.gate.weight", .{router});
+            const zeros = try allocator.alloc(u8, plan.hidden * 2);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            try builder.add(name, "BF16", &.{ 1, plan.hidden }, zeros);
+            const owned_name = try allocator.dupe(u8, name);
+            pending.append(allocator, owned_name) catch |e| {
+                allocator.free(owned_name);
+                return e;
+            };
         }
     }
     if (builder.count != 0) {
@@ -436,6 +463,17 @@ pub fn buildConfig(
     if (parsed != .object) return error.UnknownSourceFormat;
     var root = parsed.object;
 
+    if (root.get("model_type")) |mt| if (mt == .string and std.mem.eql(u8, mt.string, "qwen3_5")) {
+        // The dense source's text_config becomes the served one-expert contract.
+        var text = (root.get("text_config") orelse return error.UnknownSourceFormat).object;
+        try text.put(a, "num_experts", .{ .integer = 1 });
+        try text.put(a, "num_experts_per_tok", .{ .integer = 1 });
+        try text.put(a, "moe_intermediate_size", text.get("intermediate_size") orelse return error.SourceConfigInvalid);
+        try text.put(a, "first_k_dense_replace", .{ .integer = 0 });
+        try text.put(a, "mtp_num_hidden_layers", .{ .integer = 0 });
+        try root.put(a, "text_config", .{ .object = text });
+    };
+
     var quant = std.json.ObjectMap.empty;
     try quant.put(a, "group_size", .{ .integer = trunk_group });
     try quant.put(a, "bits", .{ .integer = trunk_bits });
@@ -539,7 +577,9 @@ pub fn buildIndex(allocator: std.mem.Allocator, entries: []const IndexEntry, tot
 }
 
 fn sidecarWanted(name: []const u8, kind: std.Io.File.Kind) bool {
-    if (kind != .file or name.len == 0 or name[0] == '.') return false;
+    // HF snapshots store every payload file as a symlink into the blob store.
+    if (kind != .file and kind != .sym_link) return false;
+    if (name.len == 0 or name[0] == '.') return false;
     const skip_suffix = [_][]const u8{ ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".orig-262k" };
     for (skip_suffix) |suf| if (std.mem.endsWith(u8, name, suf)) return false;
     if (std.mem.eql(u8, name, "config.json") or std.mem.eql(u8, name, "model.safetensors.index.json")) return false;
@@ -620,7 +660,7 @@ test "pack: the Qwen trunk is renamed, affine-quantized by rule, and the experts
 
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
-    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, 8, 64, &.{});
+    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, .{ .arch = .qwen4_exp }, 8, 64, &.{});
     defer trunk.deinit();
     try t.expectEqual(@as(usize, 1), trunk.shard_files);
 
@@ -680,7 +720,7 @@ test "pack: the Qwen trunk stores norm weights as one plus the source, conv kern
     defer src.deinit();
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
-    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, 8, 64, &.{});
+    var trunk = try writeQwenTrunk(t.allocator, io, out_dir.dir, &src, .{ .arch = .qwen4_exp }, 8, 64, &.{});
     defer trunk.deinit();
 
     const raw = try out_dir.dir.readFileAlloc(io, "model-trunk-00000.safetensors", t.allocator, .limited(1 << 24));
@@ -863,6 +903,32 @@ test "pack: a table codebook's stamp names its table and digest, and the engine'
     try t.expect(mcg.table == null and mcg.digest == null);
 }
 
+test "pack: a dense qwen3_5 config gains the one-expert contract, the expert_quant stamp and no n-gram keys" {
+    const t = std.testing;
+    const src_cfg =
+        \\{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","hidden_size":256,"intermediate_size":512,"num_hidden_layers":2},"vision_config":{"depth":32}}
+    ;
+    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &.{}, null, .{ .k_text = "2.5", .codebook = "mcg", .window = 15 });
+    defer t.allocator.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try t.expectEqualStrings("qwen3_5", root.get("model_type").?.string);
+    const text = root.get("text_config").?.object;
+    try t.expectEqual(@as(i64, 1), text.get("num_experts").?.integer);
+    try t.expectEqual(@as(i64, 1), text.get("num_experts_per_tok").?.integer);
+    try t.expectEqual(@as(i64, 512), text.get("moe_intermediate_size").?.integer);
+    try t.expectEqual(@as(i64, 0), text.get("first_k_dense_replace").?.integer);
+    try t.expectEqual(@as(i64, 0), text.get("mtp_num_hidden_layers").?.integer);
+    try t.expect(root.get("ngram_table") == null);
+    try t.expect(root.get("vision_config") != null);
+    const q = root.get("quantization").?.object;
+    try t.expectEqual(@as(i64, 8), q.get("bits").?.integer);
+    const eq = root.get("expert_quant").?.object;
+    try t.expectEqualStrings("exl3", eq.get("format").?.string);
+    try t.expectEqual(@as(f64, 2.5), eq.get("k").?.float);
+}
+
 fn modelsRoot(buf: []u8, name: []const u8) error{SkipZigTest}![]const u8 {
     const root = std.c.getenv("SUSHI_MODELS_DIR") orelse return error.SkipZigTest;
     const text = std.mem.span(root);
@@ -893,7 +959,7 @@ test "pack: the trunk plan names every tensor of a served Qwen pack and quantize
     var it = src.tensors.iterator();
     while (it.next()) |e| {
         const key = e.key_ptr.*;
-        if (qwenIsExpertOrNgram(key)) continue;
+        if (qwenIsExpertOrNgram(.qwen4_exp, key)) continue;
         var nb: [256]u8 = undefined;
         const served = try qwenServedName(&nb, key);
         const action = source.trunkSpecForTensor(.qwen4_exp, key, e.value_ptr.dtype, e.value_ptr.shape, 8, 64);

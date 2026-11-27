@@ -8,7 +8,7 @@ const qwen4_forward = @import("qwen4_forward.zig");
 const pc = @import("../prefix_cache.zig");
 const log = @import("../log.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
-const gdn_decode = @import("gdn_decode.zig");
+const gdn_decode = @import("../gdn_decode.zig");
 const qsa_state = @import("qwen4_qsa_state.zig");
 
 /// Each turn's prompt-end GDN state is the restore point the next turn takes and nothing else does: held in RAM, not

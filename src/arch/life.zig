@@ -25,6 +25,10 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: trunk.ModelConfig,
             var m = try registry.Mod(t).init(io, allocator, config, weights, s);
             m.arch = t;
             m.warm_seal = scope.seal;
+            // The shared GDN pipelined prefill kernel binds per-arch geometry facts
+            // the eligibility gate cannot check: it engages only for a
+            // long-context-gated arch's config.
+            if (config.longCtxGated()) @import("../gdn.zig").gdnSetPipelinedArch(true);
             break :blk m;
         },
     };

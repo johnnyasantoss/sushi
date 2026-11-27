@@ -16,7 +16,7 @@ sushi convert exl3 --model <source dir> --out <pack dir> [options]
 
 | flag | default | meaning |
 |---|---|---|
-| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); Qwen3.8-Flash-Next, MiMo-V2.6-Flash and GLM-5.3-Flash only, any other architecture or format is refused by name |
+| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); Qwen3.8-Flash-Next, dense Qwen3.8-27B, MiMo-V2.6-Flash and GLM-5.3-Flash only, any other architecture or format is refused by name |
 | `--out <dir>` | required | pack directory; refused when it already holds files, except with `--resume` |
 | `--experts-k <K>` | 2.5 | routed-expert rate in bits per weight, 1.5 to 8 in steps of 0.125; with `--rate-plan`, the rate of every layer the plan does not name (the MTP head) |
 | `--rate-plan <file>` | none | per-expert gate/up and down rates per layer; each planned layer is written as [rate groups](#rate-groups) |
@@ -64,6 +64,13 @@ written the way each served pack stores it.
 | Qwen n-gram table (`ngram_table.bin`) | the source's n-gram shards merged into one 4-bit group-32 table |
 | tokenizer, chat template, generation config, license, preprocessor configs | copied |
 | `model.safetensors.index.json`, `config.json` | written last; `config.json` is the source's plus `quantization`, `ngram_table` and `expert_quant` |
+
+Dense Qwen3.8-27B (`qwen3_5`) packs the same shape with E=1: every layer's dense MLP becomes a single-expert EXL3 bank
+(`layer-{L}.safetensors`, `switch_mlp.{gate,up,down}_proj` with `num_experts=1` in the config), the trunk is MLX affine
+8-bit group 64, and each layer's router `language_model.model.layers.{L}.mlp.gate.weight` is SYNTHESIZED into the trunk
+shard as `[1, hidden]` zeros — the engine reads the expert count from the router shape alone. The dense source has no
+n-gram table and phase 1 skips the MTP head entirely (`mtp_num_hidden_layers=0`, no `mtp-*.safetensors`); the vision
+towers keep their bf16 weights.
 
 Every Qwen trunk linear uses one group, `--trunk-group` (64 by default). The served packs mix group 64 and 128 across tensors with identical shapes; no shape rule decides it. Their picks come from a tuned, error-based allocation the public encoder does not have, so the encoder stays uniform.
 
@@ -510,3 +517,6 @@ BF16 is read directly, FP8 e4m3 with 128x128 block scales through the `fp8_block
 e8m0 scale per 32) through the MiMo source reader plus a dequant; DeepSeek-V4.1's routed experts (`I8` e2m1 pairs, low nibble
 first, `F8_E8M0` scales, `layers.L.ffn.experts.E.w1|w3|w2`) are the same decode behind `Arch.deepseek_v41`. A fixture pins each
 against the source's own dequant. The dequantized source is the target. A source the reader cannot identify is refused.
+Dense Qwen3.8-27B arrives only as BF16: its per-layer 2-D MLP weights are read through the same BF16 path and transposed into
+the public `[in, out]` convention (`model.language_model.layers.{N}.mlp.{gate,up,down}_proj.weight`, `down` `[hidden, inter]`,
+the others `[inter, hidden]`).

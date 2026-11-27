@@ -467,9 +467,8 @@ fn convertExperts(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, out: std.
     const x = try fileArray(a, unit.rows_path, tokens, hidden, .bfloat16, 2);
     defer _ = mlx.mlx_array_free(x);
     const geom = convert.Geometry{ .experts = unit.experts, .hidden = hidden, .inter = cfg.moe_inter };
-    var rh = try hessians.RowsHessians.init(a, s, src, unit.layer, unit.stage, geom, x, ids, unit.top_k);
+    var rh = try hessians.RowsHessians.init(a, s, src, unit.layer, unit.stage, .deepseek_v41, geom, x, ids, unit.top_k);
     defer rh.deinit();
-    rh.arch = .deepseek_v41;
     rh.limit = cfg.swiglu_limit;
     var widest = format.Rate{ .n = 0 };
     for (unit.classes) |c| widest.n = @max(widest.n, @max(c.gate_up.n, c.down.n));
@@ -566,7 +565,7 @@ const StageTap = struct {
             defer self.a.free(bytes);
             try writeFd(self.ffn_fd[si], bytes);
         }
-        try self.gramInto(&self.acc[si][@intFromEnum(kind)], &self.rows[si][@intFromEnum(kind)], x, kind == .wo_a_in);
+        try self.gramInto(&self.acc[si][@backingInt(kind)], &self.rows[si][@backingInt(kind)], x, kind == .wo_a_in);
     }
 
     fn routes(ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
@@ -592,7 +591,7 @@ const StageTap = struct {
             const acc = self.acc[si][k];
             if (acc.ctx == null) continue;
             var nb: [96]u8 = undefined;
-            const name = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ self.layers + si, @tagName(@as(dsv.TapKind, @enumFromInt(k))) });
+            const name = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ self.layers + si, @tagName(@as(dsv.TapKind, @fromBackingInt(@intCast(k)))) });
             try addSum(&b, self.a, self.s, name, acc, self.rows[si][k]);
         };
         // Stage 0 holds the main projection.
@@ -631,7 +630,7 @@ fn writeFd(fd: std.c.fd_t, bytes: []const u8) !void {
     while (done < bytes.len) {
         const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (got < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.StageWriteFailed;
         }
         done += @intCast(got);

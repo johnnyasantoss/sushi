@@ -813,6 +813,39 @@ pub const tiny = struct {
         try file.appendSlice(allocator, dn_bytes);
         try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file.items });
     }
+
+    /// A dense qwen3_5 source's layer-0 MLP: plain 2-D per-projection weights, one layer.
+    pub fn writeDenseSource(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prng: *std.Random.DefaultPrng, layer_prefix: []const u8, n_hidden: usize, n_inter: usize) !void {
+        const r = prng.random();
+        const projs = [3]struct { suffix: []const u8, rows: usize, cols: usize }{
+            .{ .suffix = "gate_proj", .rows = n_inter, .cols = n_hidden },
+            .{ .suffix = "up_proj", .rows = n_inter, .cols = n_hidden },
+            .{ .suffix = "down_proj", .rows = n_hidden, .cols = n_inter },
+        };
+        var header = std.ArrayList(u8).empty;
+        defer header.deinit(allocator);
+        try header.appendSlice(allocator, "{");
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(allocator);
+        for (projs, 0..) |proj, ri| {
+            const w = try allocator.alloc(u16, proj.rows * proj.cols);
+            defer allocator.free(w);
+            for (w) |*v| v.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * 0.05)) >> 16);
+            if (ri != 0) try header.appendSlice(allocator, ",");
+            try header.print(allocator, "\"{s}.0.mlp.{s}.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer_prefix, proj.suffix, proj.rows, proj.cols, payload.items.len, payload.items.len + w.len * 2 });
+            try payload.appendSlice(allocator, std.mem.sliceAsBytes(w));
+        }
+        try header.appendSlice(allocator, "}");
+        while (header.items.len % 8 != 0) try header.append(allocator, ' ');
+        var file = std.ArrayList(u8).empty;
+        defer file.deinit(allocator);
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, header.items.len, .little);
+        try file.appendSlice(allocator, &len);
+        try file.appendSlice(allocator, header.items);
+        try file.appendSlice(allocator, payload.items);
+        try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file.items });
+    }
 };
 
 const FixedHessians = struct {
@@ -1255,5 +1288,72 @@ test "convert: the compensated target is W when the BF16 path agrees, moves the 
     for (0..tiny.experts) |e| {
         try format.reconstructPublic(t.allocator, tr[e * tiles ..][0..tiles], suh[e * 128 ..][0..128], svh[e * 128 ..][0..128], 128, 128, policy.rate, policy.dec, &bits);
         for (bits, fakes[1].seen_gate[e]) |b, v| try t.expectEqual(format.f16BitsToF32(b), v);
+    }
+}
+
+test "convert: a dense qwen3_5 layer converts its one expert into an E=1 bank that decodes near its source" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const io = t.io;
+    const H = 128;
+    const I = 128;
+    var prng = std.Random.DefaultPrng.init(80);
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try tiny.writeDenseSource(t.allocator, io, src_dir.dir, &prng, "model.language_model.layers", H, I);
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    var out_dir = t.tmpDir(.{});
+    defer out_dir.cleanup();
+    const rate = format.Rate{ .n = 48 };
+    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    var fixed = FixedHessians{ .rows = 500, .scale = 40 };
+    const stats = try convertQwenLayer(
+        t.allocator,
+        mlx.gpuStream(),
+        io,
+        out_dir.dir,
+        &src,
+        0,
+        false,
+        .{ .experts = 1, .hidden = H, .inter = I },
+        .{ .rate = rate, .dec = dec, .arch = .qwen3_5 },
+        fixed.source(),
+    );
+    try t.expectEqual(@as(usize, 0), stats.gate_up_identity);
+    try t.expectEqual(@as(usize, 0), stats.down_identity);
+    try t.expectEqual(@as(usize, 1), stats.experts);
+
+    const raw = try out_dir.dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
+    defer t.allocator.free(raw);
+    const aligned = try t.allocator.alignedAlloc(u8, .of(u16), raw.len);
+    defer t.allocator.free(aligned);
+    @memcpy(aligned, raw);
+    var file = try st.parse(t.allocator, aligned);
+    defer file.deinit(t.allocator);
+
+    const weight = try t.allocator.alloc(f32, H * I);
+    defer t.allocator.free(weight);
+    const decoded = try t.allocator.alloc(u16, H * I);
+    defer t.allocator.free(decoded);
+    for (roles, 0..) |role, p| {
+        const in: usize = if (p == 2) I else H;
+        const out: usize = if (p == 2) H else I;
+        var key: [160]u8 = undefined;
+        const trellis = st.slice(u16, file.tensors.get(try std.fmt.bufPrint(&key, "language_model.model.layers.0.mlp.switch_mlp.{s}.trellis", .{role.suffix()})).?);
+        const suh = st.slice(u16, file.tensors.get(try std.fmt.bufPrint(&key, "language_model.model.layers.0.mlp.switch_mlp.{s}.suh", .{role.suffix()})).?);
+        const svh = st.slice(u16, file.tensors.get(try std.fmt.bufPrint(&key, "language_model.model.layers.0.mlp.switch_mlp.{s}.svh", .{role.suffix()})).?);
+        const tiles = (in / 16) * (out / 16) * rate.n;
+        try src.readExpertPublic(t.allocator, .qwen3_5, 0, false, role, 0, in, out, weight);
+        try format.reconstructPublic(t.allocator, trellis[0..tiles], suh[0..in], svh[0..out], in, out, rate, dec, decoded);
+        var num: f64 = 0;
+        var den: f64 = 0;
+        for (weight, decoded) |w, bits| {
+            const d = @as(f64, format.f16BitsToF32(bits)) - w;
+            num += d * d;
+            den += @as(f64, w) * w;
+        }
+        try t.expect(@sqrt(num / den) < 0.45);
     }
 }

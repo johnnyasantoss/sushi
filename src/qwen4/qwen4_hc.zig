@@ -38,7 +38,6 @@ const standinOnes = trunk.standinOnes;
 const standinRef = trunk.standinRef;
 const verifySharedHardware = trunk.verifySharedHardware;
 
-
 pub fn claimPleSpecCapture(entry: *SSMCacheEntry, n: usize, ctx_len: usize, capturing: bool) bool {
     if (capturing and ctx_len + n <= entry.spec_ple_tokens.len) {
         entry.spec_ple_len = @intCast(ctx_len + n);
@@ -1982,7 +1981,7 @@ test "a closure's op chain gives MLX's bytes on the engine's stream with no MLX 
     xfm.s = gpu;
     xfm.config.hc_count = 4;
     xfm.config.hidden_size = 64;
-    qwen4_forward.compileGdnGate(&xfm);
+    @import("../gdn.zig").compileGdnGate(&xfm);
     qwen4_forward.compileQwen4Hc(&xfm);
     defer xfm.arch_state.qwen4.clearCompiled();
     const st = &xfm.arch_state.qwen4;
@@ -2046,14 +2045,13 @@ fn expectSameBytes(want: mlx.mlx_array, got: mlx.mlx_array) !void {
 
 /// The op chain the forward runs where a closure is not compiled, by the closure's name.
 fn closureChain(xfm: *Trunk, name: []const u8, in: []const mlx.mlx_array) !mlx.mlx_array {
-    if (std.mem.eql(u8, name, "gdn gate")) return @import("qwen4_gdn.zig").gdnGateChain(in[0], in[1], in[2], xfm.config.gdnGateDtype(), xfm.s);
+    if (std.mem.eql(u8, name, "gdn gate")) return @import("../gdn.zig").gdnGateChain(in[0], in[1], in[2], xfm.config.gdnGateDtype(), xfm.s);
     if (std.mem.eql(u8, name, "hc silu")) return xfm.silu(in[0]);
     if (std.mem.eql(u8, name, "hc mix")) return hcMixChain(xfm, in[0], in[1]);
     if (std.mem.eql(u8, name, "hc inj")) return hcInjChain(xfm, in[0]);
     if (std.mem.eql(u8, name, "hc write")) return hcWriteChain(xfm, in[0], in[1], in[2]);
     unreachable;
 }
-
 
 test "a forward's PLE read of a sampled token waits for the sample's pass, not for the forward's layers encoded after it" {
     try mlx.requireGpu();

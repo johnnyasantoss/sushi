@@ -1,7 +1,7 @@
 //! Trunk projections stored as STQ trellis banks, through the Flash-Next layers that read them: loading beside affine and
 //! dense tensors, stacking, the head, and each layer against its dense twin (the bank decoded on the host).
 const std = @import("std");
-const qwen4_gdn = @import("qwen4_gdn.zig");
+const gdn = @import("../gdn.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
@@ -520,7 +520,7 @@ fn gdnTwinCase(stacked: bool) !void {
     defer cache.deinit();
     cache.bound(test_request_end);
     var xfm = bareTransformer(s, cache);
-    defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps }) |p| {
+    defer inline for (.{ &xfm.gdn_scratch.q_scale, &xfm.gdn_scratch.k_scale, &xfm.gdn_scratch.eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
     const dec = expert_exl3.Decode.tabled(.spec1, .w15);
@@ -603,9 +603,9 @@ fn gdnTwinCase(stacked: bool) !void {
         };
         const x = try rand(rnd, &.{ 1, seq, hidden }, 2.0, s);
         defer _ = mlx.mlx_array_free(x);
-        const got = try qwen4_gdn.gatedDeltaNetProjected(&xfm, x, &la_stq, &entries[0], 0, 1, seq, seq > 1, null, false);
+        const got = try gdn.gatedDeltaNetProjected(&xfm, x, &la_stq, &entries[0], 0, 1, seq, seq > 1, null, false);
         defer _ = mlx.mlx_array_free(got);
-        const want = try qwen4_gdn.gatedDeltaNetProjected(&xfm, x, &la_twin, &entries[1], 0, 1, seq, seq > 1, null, false);
+        const want = try gdn.gatedDeltaNetProjected(&xfm, x, &la_twin, &entries[1], 0, 1, seq, seq > 1, null, false);
         defer _ = mlx.mlx_array_free(want);
         try testing.expect(try relRms(s, got, want) < STQ_PROJECTION_BAR);
     }

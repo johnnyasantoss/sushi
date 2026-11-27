@@ -6,7 +6,7 @@ const trunk_mod = @import("../trunk.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
-const qwen4_gdn = @import("qwen4_gdn.zig");
+const gdn = @import("../gdn.zig");
 const attn_kernels = @import("../attn_kernels.zig");
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
@@ -19,13 +19,13 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
 }
 
 /// The recurrent state sets a speculative round keeps past its new state from the verify to the rollback, at its
-/// dearest verify width: a fold verify's per-row states (`qwen4_gdn.gdnVerifyFoldFor`), else the replay's pre-state.
+/// dearest verify width: a fold verify's per-row states (`gdn.gdnVerifyFoldFor`), else the replay's pre-state.
 /// A round of joined rows also holds each row's state in the group's merged state and that state's successor.
 pub fn roundCaptureStates(config: *const model_mod.ModelConfig) ?u64 {
     var solo: u64 = 1;
     var rows: c_int = 2;
     while (rows <= 1 + @as(c_int, @intCast(@import("../mtp.zig").MAX_DEPTH))) : (rows += 1) {
-        if (qwen4_gdn.gdnVerifyFoldFor(rows)) solo = @max(solo, @as(u64, @intCast(rows)));
+        if (gdn.gdnVerifyFoldFor(rows)) solo = @max(solo, @as(u64, @intCast(rows)));
     }
     const joins = @import("../cooler_side.zig").onEngine(config) and @import("qwen4_config.zig").supportsBatchedRows(config);
     return solo + (if (joins) joined_round_states else 0);
@@ -207,4 +207,3 @@ pub fn residentCheckpointCap(config: *const model_mod.ModelConfig) ?u64 {
     if (!bills.diskTierOn(config)) return null;
     return trunk_mod.SSM_RESIDENT_MAX;
 }
-

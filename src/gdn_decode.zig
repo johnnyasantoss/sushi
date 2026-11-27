@@ -10,17 +10,16 @@
 //! kernel and host plumbing from mlx-serve #517 by Samuel Reed); its Hadamard
 //! norm-gate-rotate kernel is not ported. The verify fold adapts mlx-serve #558.
 const std = @import("std");
-const mlx = @import("../mlx.zig");
-const log = @import("../log.zig");
-const trunk_mod = @import("../trunk.zig");
+const mlx = @import("mlx.zig");
+const log = @import("log.zig");
+const trunk_mod = @import("trunk.zig");
 const testing = std.testing;
-const qwen4_test_support = @import("qwen4_test_support.zig");
-const logicalSsmCapture = qwen4_test_support.logicalSsmCapture;
-const test_support = @import("../test_support.zig");
+const test_support = @import("test_support.zig");
 const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
+const Trunk = trunk_mod.Trunk;
 
-const HEADER = @import("../trunk.zig").GDN_KERNEL_HEADER;
+const HEADER = @import("trunk.zig").GDN_KERNEL_HEADER;
 
 pub const K1_SOURCE =
     \\constexpr int NSG = NT / 32;
@@ -533,7 +532,6 @@ pub const Fold = struct {
     }
 };
 
-
 const FOLD_NT: c_int = 1024;
 pub var fold_nt_override: ?c_int = null;
 var fold_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -599,7 +597,9 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
     if (fold_ok[idx] == null) {
         if (mlx.errorPending()) return error.MlxError;
         var dummy: [ins.len]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (dummy) |a| { if (a.ctx != null) _ = mlx.mlx_array_free(a); };
+        defer for (dummy) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
         for (ins, 0..) |a, i| {
             dummy[i] = mlx.mlx_array_new();
             const shape = mlx.getShape(a);
@@ -726,6 +726,52 @@ test "gdn recur: on the engine before the seal a verify that keeps only its fina
         replay.deinit();
     }
     try testing.expectEqual(late, mlx.engine.latePipelines());
+}
+
+/// The logical SSM state of a captured verify: the state after every accepted prefix (rebuilt from a
+/// replay record when the verify kept only its final state) with the final state appended. The
+/// byte-equality bar shared code and the arch tests compare rollback histories with.
+pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.mlx_array {
+    if (entry.spec_state_seq.ctx == null and entry.spec_replay.held()) {
+        // A replaying verify: the state after every accepted prefix, rebuilt, then the final state.
+        const rows = mlx.getShape(entry.spec_conv_input)[1] - 3;
+        var parts: [MAX_SEQ]mlx.mlx_array = undefined;
+        var built: usize = 0;
+        defer for (parts[0..built]) |part| {
+            _ = mlx.mlx_array_free(part);
+        };
+        var i: c_int = 1;
+        while (i < rows) : (i += 1) {
+            const state = try replayState(entry.spec_replay, entry.spec_conv_input, i, s);
+            defer _ = mlx.mlx_array_free(state);
+            parts[built] = mlx.mlx_array_new();
+            built += 1;
+            try mlx.check(mlx.mlx_expand_dims(&parts[built - 1], state, 0, s));
+        }
+        parts[built] = mlx.mlx_array_new();
+        built += 1;
+        try mlx.check(mlx.mlx_expand_dims(&parts[built - 1], entry.ssm_state, 0, s));
+        return Trunk.concatAxis0(s, parts[0..built]);
+    }
+    const shape = mlx.getShape(entry.spec_state_seq);
+    if (shape.len != 5 or shape[0] < 1) return error.SpecCaptureShape;
+    var final = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(final);
+    try mlx.check(mlx.mlx_expand_dims(&final, entry.ssm_state, 0, s));
+    if (shape[0] == 1) {
+        const whole = final;
+        final = mlx.mlx_array_new();
+        return whole;
+    }
+    var prefix = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prefix);
+    var stop: [5]c_int = undefined;
+    @memcpy(&stop, shape);
+    stop[0] -= 1;
+    const start: [5]c_int = @splat(0);
+    const stride: [5]c_int = @splat(1);
+    try mlx.check(mlx.mlx_slice(&prefix, entry.spec_state_seq, &start, 5, &stop, 5, &stride, 5, s));
+    return Trunk.concatAxis0(s, &.{ prefix, final });
 }
 
 test "logical capture includes every defined state and the separate final state" {

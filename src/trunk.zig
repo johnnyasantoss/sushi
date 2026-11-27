@@ -17,6 +17,7 @@ const mrope = @import("mrope.zig");
 const kv_quant = @import("kv_quant.zig");
 
 const arch_kernels = @import("arch/kernels.zig");
+const gdn = @import("gdn.zig");
 const kv_cache = @import("kv_cache.zig");
 const model_handle = @import("model_handle.zig");
 pub const CaptureLayers = model_handle.CaptureLayers;
@@ -823,6 +824,9 @@ pub const Trunk = struct {
     /// The seal its Cooler build lifted (`arch_cooler.LoadScope.build`): its warm's end takes it (`warmEnded`), and a
     /// model torn down before then ends it, so a failed load leaves the engine as it found it.
     warm_seal: ?mlx.engine.Seal = null,
+    /// The shared GDN block's per-model scratch (`gdn.zig`): decode constants and the compiled
+    /// gate closure, built on first use, freed in `deinitTrunk`.
+    gdn_scratch: gdn.Scratch = .{},
     config: ModelConfig,
     cache: KVCache,
     s: mlx.mlx_stream,
@@ -1572,6 +1576,7 @@ pub const Trunk = struct {
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
         self.releaseCells();
         self.releaseJoinedVerifyLogits();
+        gdn.deinitScratch(self);
         if (self.compiled_gelu) |cg| _ = mlx.mlx_closure_free(cg);
         if (self.compiled_geglu) |cg| _ = mlx.mlx_closure_free(cg);
         if (self.compiled_moe_routing) |cmr| _ = mlx.mlx_closure_free(cmr);
@@ -4695,6 +4700,16 @@ fn appendWeightArrays(vec: mlx.mlx_vector_array, ends: [6]mlx.mlx_array, moe_lay
     for (ml) |*lw| layer_weights.appendLayerWeights(vec, lw);
 }
 
+/// A qk-norm weight, folded to (1 + w) when the checkpoint stores zero-centered
+/// norms (norm_has_offset); raw otherwise. Ownership joins the load's owned list.
+fn qkNormWeight(weights: *Weights, name_buf: *[256]u8, prefix: []const u8, li: u32, suffix: []const u8, config: *const ModelConfig, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !mlx.mlx_array {
+    const raw = try getLayerWeight(weights, name_buf, prefix, li, suffix);
+    if (!config.norm_has_offset) return raw;
+    const bumped = try addOne(raw, s);
+    try owned.append(allocator, bumped);
+    return bumped;
+}
+
 pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !struct { moe_layers: []MoeLayerWeights, ssm_entries: []SSMCacheEntry, owned_bf16: []mlx.mlx_array } {
     log.info("Precomputing MoE layer weights...\n", .{});
     const prefix = config.weight_prefix;
@@ -4717,14 +4732,27 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
         const is_linear = config.isLinearLayer(li);
 
         // A hyper-connected trunk has no per-layer norms: the stream read normalizes.
+        // Zero-centered norms (norm_has_offset): the checkpoint stores w, the forward
+        // wants (1 + w) — same fold final_norm gets below. The GDN norm-gate weight is
+        // NOT folded: HF's RMSNormGated multiplies by the raw weight (gdn.zig).
         lw.input_norm = if (hyper_connected)
             mlx.mlx_array_new()
-        else
-            try getLayerWeight(weights, name_buf, prefix, li, "input_layernorm.weight");
+        else blk: {
+            const raw = try getLayerWeight(weights, name_buf, prefix, li, "input_layernorm.weight");
+            if (!config.norm_has_offset) break :blk raw;
+            const bumped = try addOne(raw, s);
+            try owned_bf16.append(allocator, bumped);
+            break :blk bumped;
+        };
         lw.post_attn_norm = if (hyper_connected)
             mlx.mlx_array_new()
-        else
-            try getLayerWeight(weights, name_buf, prefix, li, "post_attention_layernorm.weight");
+        else blk: {
+            const raw = try getLayerWeight(weights, name_buf, prefix, li, "post_attention_layernorm.weight");
+            if (!config.norm_has_offset) break :blk raw;
+            const bumped = try addOne(raw, s);
+            try owned_bf16.append(allocator, bumped);
+            break :blk bumped;
+        };
         lw.is_linear = is_linear;
 
         // `moe_layers` comes from `allocator.alloc` which skips struct defaults, so every
@@ -4884,8 +4912,9 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     .o_w = o.w,
                     .o_s = o.s,
                     .o_b = o.b,
-                    .q_norm = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.q_norm.weight"),
-                    .k_norm = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.k_norm.weight"),
+                    // Zero-centered qk norms: fold (1 + w) like the residual norms.
+                    .q_norm = try qkNormWeight(weights, name_buf, prefix, li, "self_attn.q_norm.weight", &config, &owned_bf16, allocator, s),
+                    .k_norm = try qkNormWeight(weights, name_buf, prefix, li, "self_attn.k_norm.weight", &config, &owned_bf16, allocator, s),
                 },
             };
             {

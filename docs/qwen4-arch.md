@@ -20,8 +20,9 @@ hidden 2560, expert intermediate 640.
 | File | Role |
 |---|---|
 | `src/qwen4/qwen4_forward.zig` / `src/qwen4/qwen4_hc.zig` / `src/qwen4/qwen4_qsa.zig` | Flash Next trunk = `forwardQwen4With` (attention, GDN, native MTP, decode/verify rows) / hyper-connections + PLE / QSA mask and block selection |
+| `src/gdn.zig` / `src/gdn_decode.zig` | The shared GatedDeltaNet block every linear-attention arch calls (Qwen and qwen3_5): `gatedDeltaNetProjected`, the fused prework/recurrence/norm-gate kernels with their composed fallbacks, the per-model scratch `Trunk.gdn_scratch`, `compileGdnGate`; see [engine-gdn](engine-gdn.md) |
 | `src/trunk.zig` / `src/model_handle.zig` | shared `Trunk`, `ForwardCtx`, arch dispatch; EXL3 MoE = `moeExl3`; `KVCache` is in `src/kv_cache.zig`, the SSM cache in `src/ssm_cache.zig` |
-| `src/qwen4/qwen4_state.zig` | What Flash-Next keeps beside the trunk: `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts and pooled rope, GDN constants, compiled closures, persistent SSM group; loaded by `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture); the trunk ops shared code calls are `State` functions (`arch/arch_state.zig`) |
+| `src/qwen4/qwen4_state.zig` | What Flash-Next keeps beside the trunk: `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts and pooled rope, compiled HC closures, persistent SSM group; loaded by `State.init`; the shared GDN scratch lives on `Trunk.gdn_scratch`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture); the trunk ops shared code calls are `State` functions (`arch/arch_state.zig`) |
 | `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + the mmapped `ngram_table.bin` row gather (2/3/4/5/6/8-bit or raw bf16) + `PrefetchPool`/`startWarm` |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar INPUT, never a template) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trunk projections stored as trellis banks: the loader (`load`, `trunk_stq`), the one-launch stacking (`fuse`, `sharedProject`) and the matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
@@ -45,7 +46,7 @@ hidden 2560, expert intermediate 640.
   A host token read inside the graph build serialized the build with the GPU.
 - **Decode kernels**: the fused hc read is LATENCY-bound (`hcWrite` DEFERS into the next
   read); HC + GDN prefill fusions take the chunk WIDTH as a scalar input. Each of the 36 GDN layers decodes and
-  verifies (S <= 8) in two dispatches: `gdn_decode.step` (`src/qwen4/gdn_decode.zig`), then the norm-gate. A
+  verifies (S <= 8) in two dispatches: `gdn_decode.step` (`src/gdn_decode.zig`), then the norm-gate. A
   full-attention layer's q/k norm and RoPE are one kernel at every width (`fusedQkNormRope256` reads S from q's shape:
   one pipeline, the composed chain's bytes); only M-RoPE image chunks compose. Details in [engine-kernels](engine-kernels.md).
 - **Trunk storage is per tensor** ([pack-format](pack-format.md#qwen4-stq)): a projection is the affine/dense `(w, s, b)`

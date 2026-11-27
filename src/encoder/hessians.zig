@@ -31,6 +31,7 @@ pub const RowsHessians = struct {
         src: *const source.SafetensorsSource,
         layer: u32,
         mtp: bool,
+        arch: source.Arch,
         geom: convert.Geometry,
         x: mlx.mlx_array,
         ids: []const i32,
@@ -55,7 +56,7 @@ pub const RowsHessians = struct {
             order[cursor[e]] = @intCast(i / topk);
             cursor[e] += 1;
         }
-        return .{ .allocator = allocator, .s = s, .src = src, .layer = layer, .mtp = mtp, .geom = geom, .x = x, .starts = starts, .order = order };
+        return .{ .allocator = allocator, .s = s, .src = src, .layer = layer, .mtp = mtp, .arch = arch, .geom = geom, .x = x, .starts = starts, .order = order };
     }
 
     pub fn deinit(self: *RowsHessians) void {
@@ -305,7 +306,7 @@ test "hessians: per-expert gate/up and down Hessians match a naive sum over the 
     const xa = mlx.mlx_array_new_data(x.ptr, &[_]c_int{ n_rows, H }, 2, .float32);
     defer _ = mlx.mlx_array_free(xa);
 
-    var rows = try RowsHessians.init(t.allocator, mlx.gpuStream(), &src, 0, false, .{ .experts = E, .hidden = H, .inter = I }, xa, &ids, topk);
+    var rows = try RowsHessians.init(t.allocator, mlx.gpuStream(), &src, 0, false, .qwen4_exp, .{ .experts = E, .hidden = H, .inter = I }, xa, &ids, topk);
     defer rows.deinit();
     const hs = rows.hessianSource();
 
@@ -386,7 +387,7 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     }
     const xa = mlx.mlx_array_new_data(x.ptr, &[_]c_int{ n_rows, H }, 2, .float32);
     defer _ = mlx.mlx_array_free(xa);
-    var rows = try RowsHessians.init(t.allocator, mlx.gpuStream(), &src, 0, false, .{ .experts = E, .hidden = H, .inter = I }, xa, &ids, topk);
+    var rows = try RowsHessians.init(t.allocator, mlx.gpuStream(), &src, 0, false, .qwen4_exp, .{ .experts = E, .hidden = H, .inter = I }, xa, &ids, topk);
     defer rows.deinit();
     const hs = rows.hessianSource();
 
@@ -420,4 +421,76 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     try t.expectEqual(@as(u64, n_rows), try hs.down(hs.ctx, 0, got));
     for (got) |v| try t.expect(std.math.isFinite(v));
     try expectGramClose(want, got, I);
+}
+
+test "hessians: one expert routed everywhere (E=1, topk 1) matches a naive sum over all rows" {
+    const t = std.testing;
+    const io = t.io;
+    const E = 1;
+    const H = 128;
+    const I = 128;
+    const topk = 1;
+    const n_rows = 96;
+    var prng = std.Random.DefaultPrng.init(93);
+    const r = prng.random();
+
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try convert.tiny.writeDenseSource(t.allocator, io, src_dir.dir, &prng, "model.language_model.layers", H, I);
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    const x = try t.allocator.alloc(f32, n_rows * H);
+    defer t.allocator.free(x);
+    for (x) |*v| v.* = r.floatNorm(f32);
+    const ids = try t.allocator.alloc(i32, n_rows);
+    defer t.allocator.free(ids);
+    @memset(ids, 0);
+    const xa = mlx.mlx_array_new_data(x.ptr, &[_]c_int{ n_rows, H }, 2, .float32);
+    defer _ = mlx.mlx_array_free(xa);
+    var rows = try RowsHessians.init(t.allocator, mlx.gpuStream(), &src, 0, false, .qwen3_5, .{ .experts = E, .hidden = H, .inter = I }, xa, ids, topk);
+    defer rows.deinit();
+    const hs = rows.hessianSource();
+
+    const wg = try t.allocator.alloc(f32, H * I);
+    defer t.allocator.free(wg);
+    const wu = try t.allocator.alloc(f32, H * I);
+    defer t.allocator.free(wu);
+    try src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .gate, 0, H, I, wg);
+    try src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .up, 0, H, I, wu);
+
+    var want_gu = try t.allocator.alloc(f64, H * H);
+    defer t.allocator.free(want_gu);
+    var want_dn = try t.allocator.alloc(f64, I * I);
+    defer t.allocator.free(want_dn);
+    @memset(want_gu, 0);
+    @memset(want_dn, 0);
+    for (0..n_rows) |row| {
+        const xr = x[row * H ..][0..H];
+        for (0..H) |i| for (0..H) |j| {
+            want_gu[i * H + j] += @as(f64, xr[i]) * xr[j];
+        };
+        var act: [I]f64 = undefined;
+        for (0..I) |j| {
+            var g: f64 = 0;
+            var u: f64 = 0;
+            for (0..H) |h| {
+                g += @as(f64, xr[h]) * wg[h * I + j];
+                u += @as(f64, xr[h]) * wu[h * I + j];
+            }
+            act[j] = g / (1.0 + @exp(-g)) * u;
+        }
+        for (0..I) |i| for (0..I) |j| {
+            want_dn[i * I + j] += act[i] * act[j];
+        };
+    }
+
+    const got_gu = try t.allocator.alloc(f32, H * H);
+    defer t.allocator.free(got_gu);
+    const got_dn = try t.allocator.alloc(f32, I * I);
+    defer t.allocator.free(got_dn);
+    try t.expectEqual(@as(u64, n_rows), try hs.gate_up(hs.ctx, 0, got_gu));
+    try t.expectEqual(@as(u64, n_rows), try hs.down(hs.ctx, 0, got_dn));
+    try expectGramClose(want_gu, got_gu, H);
+    try expectGramClose(want_dn, got_dn, I);
 }

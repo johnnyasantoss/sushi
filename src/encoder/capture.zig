@@ -634,7 +634,7 @@ pub const Capture = struct {
             self.rows_f = try self.targetRows(loaded, dir, layer, bdir);
             try self.logDrift(layer);
         }
-        self.rows_h = try hessians.RowsHessians.init(self.allocator, self.hessianStream(), self.src, layer, false, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
+        self.rows_h = try hessians.RowsHessians.init(self.allocator, self.hessianStream(), self.src, layer, false, info.arch, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
         if (self.rows_f) |f| self.rows_h.?.xf = f.x;
         return self.rows_h.?.hessianSource();
     }
@@ -718,8 +718,8 @@ pub const Capture = struct {
         if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.s, self.rows.?));
         if (self.rows_f != null) try self.logDrift(layer);
         const hs = self.hessianStream();
-        self.rows_h = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
-        self.rows_hd = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.geom, self.rows_c.?.x, self.rows_c.?.ids, self.rows_c.?.topk);
+        self.rows_h = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.arch, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
+        self.rows_hd = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.arch, info.geom, self.rows_c.?.x, self.rows_c.?.ids, self.rows_c.?.topk);
         if (self.rows_f) |f| {
             self.rows_h.?.xf = f.x;
             self.rows_hd.?.xf = f.x;
@@ -1148,14 +1148,14 @@ fn rowsAgree(want: RowsTrace, got: RowsTrace) !void {
     try t.expect(worst <= rows_rel_tolerance * peak);
 }
 
-fn hessianRelDiff(allocator: std.mem.Allocator, s: mlx.mlx_stream, src: *const source.SafetensorsSource, layer: u32, geom: convert.Geometry, want: RowsTrace, got: RowsTrace, expert: usize, down: bool) !f64 {
+fn hessianRelDiff(allocator: std.mem.Allocator, s: mlx.mlx_stream, src: *const source.SafetensorsSource, layer: u32, arch: source.Arch, geom: convert.Geometry, want: RowsTrace, got: RowsTrace, expert: usize, down: bool) !f64 {
     const n = if (down) geom.inter else geom.hidden;
     var sides: [2][]f32 = undefined;
     for (&sides, [2]RowsTrace{ want, got }) |*side, r| {
         const rows_n = r.x.len / geom.hidden;
         const x = mlx.mlx_array_new_data(r.x.ptr, &[_]c_int{ @intCast(rows_n), @intCast(geom.hidden) }, 2, .float32);
         defer _ = mlx.mlx_array_free(x);
-        var rh = try hessians.RowsHessians.init(allocator, s, src, layer, false, geom, x, r.ids, r.topk);
+        var rh = try hessians.RowsHessians.init(allocator, s, src, layer, false, arch, geom, x, r.ids, r.topk);
         defer rh.deinit();
         const hs = rh.hessianSource();
         side.* = try allocator.alloc(f32, n * n);
@@ -1275,8 +1275,8 @@ test "capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS
     for (streamed.items, reference.items, 0..) |want, got, layer| {
         try rowsAgree(want, got);
         for ([_]usize{ 0, 5, 11 }) |e| {
-            try t.expect(try hessianRelDiff(t.allocator, mlx.gpuStream(), &slice_src, @intCast(layer), geom, want, got, e, false) <= hessian_rel_tolerance);
-            try t.expect(try hessianRelDiff(t.allocator, mlx.gpuStream(), &slice_src, @intCast(layer), geom, want, got, e, true) <= hessian_rel_tolerance);
+            try t.expect(try hessianRelDiff(t.allocator, mlx.gpuStream(), &slice_src, @intCast(layer), .qwen4_exp, geom, want, got, e, false) <= hessian_rel_tolerance);
+            try t.expect(try hessianRelDiff(t.allocator, mlx.gpuStream(), &slice_src, @intCast(layer), .qwen4_exp, geom, want, got, e, true) <= hessian_rel_tolerance);
         }
     }
 }

@@ -5,8 +5,8 @@
 const custom = @import("../tensor/metallib_custom.zig");
 const trunk = @import("../trunk.zig");
 const attn = @import("../attn_kernels.zig");
-const gdn_dec = @import("gdn_decode.zig");
-const qgdn = @import("qwen4_gdn.zig");
+const gdn_dec = @import("../gdn_decode.zig");
+const qgdn = @import("../gdn.zig");
 const qsel = @import("qwen4_qsa_select.zig");
 const qgat = @import("qwen4_qsa_gather.zig");
 const qsa = @import("qwen4_qsa.zig");
@@ -261,7 +261,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "gated_delta_pipelined_tb12",
-        .source = if (custom.is_codegen) @embedFile("../kernels/gdn_pipelined.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../gdn_pipelined.metal") else "",
         .inputs = &gdn_blocked_ins,
         .outputs = &gdn_blocked_outs,
         .params = &gdn_blocked_params_narrow,

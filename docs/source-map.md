@@ -54,7 +54,7 @@ Which file under `src/` holds what, and the doc to read before changing it. A ne
 | `engram.zig` | Engram for any arch: the reference n-gram hash (multipliers drawn per module id and seed, prime buckets), the on-disk table reader, its row cache and read-ahead; an arch gives the geometry and the tables' names | dsv41-arch, hy4-flash-arch |
 | `drafter_rows.zig` / `expert_usage.zig` / `weights_where.zig` | the block drafters' (DSpark's and DFly2's) verify width and the generator's drafter types (a drafting method like DFlash); the pack's `expert_usage.json` and the `--drop-expert` set it ranks; the keep-predicate shard loader | dsv41-arch, pack-format |
 | `qwen4/qwen4_exp.zig` / `hc_prefill.zig` | Flash-Next n-gram host side, fused HC prefill | qwen4-arch |
-| `qwen4/gdn_decode.zig` | fused GDN decode/verify step (one dispatch) | engine-kernels |
+| `gdn.zig` / `gdn_decode.zig` | the shared GatedDeltaNet block (`gatedDeltaNetProjected`, fused kernels, `Trunk.gdn_scratch`) and its fused decode/verify step | engine-gdn |
 | `mimo2/mimo_source.zig` / `mimo2/mimo2_load.zig` / `fp8_block.zig` | MiMo source headers, FP8 trunk + GEMV, rank-local QKV; its own load (weights, resident bytes, heads, spec warmup) | mimo2-arch |
 | `expert_store.zig` / `expert_drop.zig` / `exl3/pack.zig` | expert layouts and `QuantStore` (byte spans of every routed bank), the `--drop-expert` set, EXL3/STQ pack reading (std only); `expert_quant.zig` re-exports the store | engine-expert-streaming |
 | `exl3/device.zig` | the device profile: the GPU's generation and class, the compute units a kernel arm may use (`Unit`, `unit_rows`), the OS, the QA switch; `withProfile` for tests | engine-kernels |

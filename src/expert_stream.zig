@@ -256,7 +256,7 @@ pub fn budgetLedger(
     const per_slot = @as(u64, layers) *| expert_bytes;
     const slots_u64 = @min((budget_bytes - fixed) / per_slot, experts);
     // A layer's cache needs two slots, and a grouped layer one expert of every rate group.
-    if (slots_u64 < @max(2, std.math.divCeil(u64, shape.layer_floor_bytes, expert_bytes) catch unreachable)) return error.SsdBudgetBelowResident;
+    if (slots_u64 < @max(@as(u64, @min(2, experts)), std.math.divCeil(u64, shape.layer_floor_bytes, expert_bytes) catch unreachable)) return error.SsdBudgetBelowResident;
     const slots: u16 = @intCast(slots_u64);
     return .{
         .budget_bytes = budget_bytes,

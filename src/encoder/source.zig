@@ -5,6 +5,7 @@ const st = @import("safetensors.zig");
 
 pub const Arch = enum {
     qwen4_exp,
+    qwen3_5,
     mimo_v2,
     glm5_next,
     deepseek_v41,
@@ -12,7 +13,7 @@ pub const Arch = enum {
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
-            .qwen4_exp, .mimo_v2 => 8,
+            .qwen4_exp, .qwen3_5, .mimo_v2 => 8,
             .glm5_next => 6,
             .deepseek_v41 => 4,
             .hy_v4_flash => 6,
@@ -21,14 +22,14 @@ pub const Arch = enum {
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
-            .qwen4_exp, .mimo_v2 => 64,
+            .qwen4_exp, .qwen3_5, .mimo_v2 => 64,
             .glm5_next, .deepseek_v41, .hy_v4_flash => 128,
         };
     }
 
     pub fn expertPrefix(self: Arch, mtp: bool) []const u8 {
         return switch (self) {
-            .qwen4_exp => if (mtp) "language_model.mtp" else "language_model.model",
+            .qwen4_exp, .qwen3_5 => if (mtp) "language_model.mtp" else "language_model.model",
             .mimo_v2 => "model",
             .glm5_next => "model.language_model",
             .deepseek_v41 => "layers",
@@ -96,6 +97,7 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     if (mt_val != .string) return error.UnknownSourceFormat;
     const mt = mt_val.string;
     if (std.mem.eql(u8, mt, "qwen4_exp") or std.mem.eql(u8, mt, "qwen4_exp_text")) return .qwen4_exp;
+    if (std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text")) return .qwen3_5;
     if (std.mem.eql(u8, mt, "mimo_v2")) return .mimo_v2;
     if (std.mem.eql(u8, mt, "glm5_next") or std.mem.eql(u8, mt, "glm5_next_text")) return .glm5_next;
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
@@ -320,6 +322,26 @@ fn qwenIsVisual(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "model.visual.") or std.mem.startsWith(u8, key, "vision_tower.");
 }
 
+const dense_mlp_suffixes = [_][]const u8{ ".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight" };
+
+/// A dense Qwen3.8-27B source keeps each MLP projection as a plain 2-D weight under the layer
+/// (`model.language_model.layers.{N}.mlp.{gate,up,down}_proj.weight`, or `mtp.layers.{N}` for the head);
+/// these are the expert banks' source, not trunk.
+pub fn qwen35IsDenseExpert(key: []const u8) bool {
+    for (dense_mlp_suffixes) |suf| {
+        if (!std.mem.endsWith(u8, key, suf)) continue;
+        const before = key[0 .. key.len - suf.len];
+        return std.mem.startsWith(u8, before, "model.language_model.layers.") or std.mem.startsWith(u8, before, "mtp.layers.");
+    }
+    return false;
+}
+
+fn qwen35RetainedAction(key: []const u8, dtype: []const u8, shape: []const usize) ?TrunkAction {
+    if (!std.mem.eql(u8, dtype, "BF16")) return null;
+    if (shape.len == 3 and shape[1] == 1 and std.mem.endsWith(u8, key, ".conv1d.weight")) return .retain_conv_last;
+    return null;
+}
+
 fn qwenRetainedAction(key: []const u8, dtype: []const u8, shape: []const usize) ?TrunkAction {
     if (!std.mem.eql(u8, dtype, "BF16")) return null;
     if (shape.len == 1 and std.mem.endsWith(u8, key, ".weight") and !qwenIsVisual(key) and !std.mem.endsWith(u8, key, ".linear_attn.norm.weight")) {
@@ -334,6 +356,7 @@ fn qwenRetainedAction(key: []const u8, dtype: []const u8, shape: []const usize) 
 
 pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape: []const usize, trunk_bits: u32, trunk_group: u32) TrunkAction {
     if (arch == .qwen4_exp) if (qwenRetainedAction(key, dtype, shape)) |action| return action;
+    if (arch == .qwen3_5) if (qwen35RetainedAction(key, dtype, shape)) |action| return action;
     if (!std.mem.eql(u8, dtype, "BF16") or shape.len != 2 or !std.mem.endsWith(u8, key, ".weight")) {
         return .retain_source;
     }
@@ -351,6 +374,20 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             if (std.mem.endsWith(u8, key, ".embed_tokens.weight")) {
                 return .{ .affine = .{ .bits = trunk_bits, .group_size = 64, .override_in_config = trunk_group != 64 } };
             }
+            const gs: u32 = if (shape[1] % trunk_group == 0) trunk_group else 64;
+            return .{ .affine = .{ .bits = trunk_bits, .group_size = gs, .override_in_config = gs != trunk_group } };
+        },
+        .qwen3_5 => {
+            if (qwen35IsDenseExpert(key) or
+                std.mem.startsWith(u8, key, "model.visual.") or
+                std.mem.startsWith(u8, key, "vision_tower."))
+            {
+                return .retain_source;
+            }
+            if (std.mem.endsWith(u8, key, ".embed_tokens.weight")) {
+                return .{ .affine = .{ .bits = trunk_bits, .group_size = 64, .override_in_config = trunk_group != 64 } };
+            }
+            if (shape[0] < 32 or shape[1] % 64 != 0) return .retain_source;
             const gs: u32 = if (shape[1] % trunk_group == 0) trunk_group else 64;
             return .{ .affine = .{ .bits = trunk_bits, .group_size = gs, .override_in_config = gs != trunk_group } };
         },
@@ -541,6 +578,18 @@ pub const SafetensorsSource = struct {
         if (dst_public.len != in_dim * out_dim) return error.ShapeMismatch;
         var key_buf: [192]u8 = undefined;
         switch (arch) {
+            .qwen3_5 => {
+                if (expert != 0) return error.ExpertIndexUnsupported;
+                const pfx = if (mtp) "mtp.layers" else "model.language_model.layers";
+                const key = try std.fmt.bufPrint(&key_buf, "{s}.{d}.mlp.{s}.weight", .{ pfx, layer, role.suffix() });
+                const loc = self.tensors.get(key) orelse return error.MissingTensor;
+                if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 2) return error.UnknownDtype;
+                if (loc.shape[0] != out_dim or loc.shape[1] != in_dim) return error.BadShape;
+                const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
+                defer allocator.free(raw_u16);
+                try self.readRange(loc, 0, std.mem.sliceAsBytes(raw_u16));
+                try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
+            },
             .qwen4_exp, .hy_v4_flash => {
                 // Hy4-Flash fuses gate and up as Qwen does, `[E, 2I, in]` gate rows first, and has no MTP bank.
                 if (arch == .hy_v4_flash and mtp) return error.MissingTensor;
@@ -670,7 +719,9 @@ pub const SafetensorsSource = struct {
 pub fn preadAll(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < dst.len) {
-        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
+        // One call at a time, under the 2 GiB macOS pread cap.
+        const chunk: usize = @min(dst.len - done, 1 << 30);
+        const got = std.c.pread(fd, dst[done..].ptr, chunk, @intCast(offset + done));
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.SourceReadFailed;
@@ -778,6 +829,39 @@ test "source: architecture identification and per-tensor trunk rules match serve
     try t.expectEqual(@as(u32, 8), mimo_o.affine.bits);
     const mimo_qkv = trunkSpecForTensor(.mimo_v2, "model.layers.0.self_attn.qkv_proj.weight", "F8_E4M3", &.{ 14848, 4096 }, 8, 64);
     try t.expect(mimo_qkv == .retain_source);
+
+    try t.expectEqual(Arch.qwen3_5, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen3_5\"}"));
+    try t.expectEqual(Arch.qwen3_5, try identifyConfigJson(t.allocator, "{\"text_config\":{\"model_type\":\"qwen3_5_text\"}}"));
+    try t.expectEqualStrings("language_model.model", Arch.qwen3_5.expertPrefix(false));
+    try t.expectEqualStrings("language_model.mtp", Arch.qwen3_5.expertPrefix(true));
+    try t.expect(qwen35IsDenseExpert("model.language_model.layers.7.mlp.gate_proj.weight"));
+    try t.expect(qwen35IsDenseExpert("mtp.layers.0.mlp.down_proj.weight"));
+    try t.expect(!qwen35IsDenseExpert("model.language_model.layers.0.mlp.gate.weight"));
+    try t.expect(!qwen35IsDenseExpert("model.language_model.layers.0.mlp.gate_proj.weight_scale"));
+    try t.expect(!qwen35IsDenseExpert("model.visual.blocks.0.mlp.linear_fc1.weight"));
+
+    const d_norm = trunkSpecForTensor(.qwen3_5, "model.language_model.layers.0.input_layernorm.weight", "BF16", &.{5120}, 8, 64);
+    try t.expect(d_norm == .retain_source);
+    const d_conv = trunkSpecForTensor(.qwen3_5, "model.language_model.layers.0.linear_attn.conv1d.weight", "BF16", &.{ 1536, 1, 4 }, 8, 64);
+    try t.expect(d_conv == .retain_conv_last);
+    const d_mlp = trunkSpecForTensor(.qwen3_5, "model.language_model.layers.0.mlp.gate_proj.weight", "BF16", &.{ 17408, 5120 }, 8, 64);
+    try t.expect(d_mlp == .retain_source);
+    const d_attn = trunkSpecForTensor(.qwen3_5, "model.language_model.layers.0.self_attn.q_proj.weight", "BF16", &.{ 6144, 5120 }, 8, 64);
+    try t.expectEqual(@as(u32, 64), d_attn.affine.group_size);
+    try t.expect(!d_attn.affine.override_in_config);
+    const d_embed = trunkSpecForTensor(.qwen3_5, "model.language_model.embed_tokens.weight", "BF16", &.{ 248320, 5120 }, 8, 64);
+    try t.expectEqual(@as(u32, 64), d_embed.affine.group_size);
+    try t.expect(!d_embed.affine.override_in_config);
+    const d_embed_128 = trunkSpecForTensor(.qwen3_5, "model.language_model.embed_tokens.weight", "BF16", &.{ 248320, 5120 }, 8, 128);
+    try t.expect(d_embed_128.affine.override_in_config);
+    const d_lm_head = trunkSpecForTensor(.qwen3_5, "lm_head.weight", "BF16", &.{ 248320, 5120 }, 8, 64);
+    try t.expectEqual(@as(u32, 64), d_lm_head.affine.group_size);
+    const d_visual = trunkSpecForTensor(.qwen3_5, "model.visual.blocks.0.attn.qkv.weight", "BF16", &.{ 4608, 5120 }, 8, 64);
+    try t.expect(d_visual == .retain_source);
+    const d_small = trunkSpecForTensor(.qwen3_5, "model.language_model.layers.0.linear_attn.A_log", "F32", &.{48}, 8, 64);
+    try t.expect(d_small == .retain_source);
+    const d_narrow = trunkSpecForTensor(.qwen3_5, "model.language_model.layers.0.self_attn.k_proj.weight", "BF16", &.{ 1024, 50 }, 8, 64);
+    try t.expect(d_narrow == .retain_source);
 }
 
 test "source: SafetensorsSource streams per-expert public weights for Qwen, GLM and MiMo and refuses GGUF" {
@@ -931,4 +1015,80 @@ test "source: a DeepSeek-V4.1 FP8 linear (E4M3 codes, one E8M0 scale per 32 x 32
 
 fn bfValue(i: usize) f32 {
     return @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
+}
+
+test "source: the dense qwen3_5 expert reader reads 2-D layer weights as transposed public rows and refuses E>1" {
+    const t = std.testing;
+    const io = t.io;
+    const hidden = 8;
+    const inter = 4;
+    // gate/up are [inter, hidden], down is [hidden, inter]; word (r,c) is r*10 + c + role*80 (bf16-exact, ≤255).
+    const roles = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
+    var payloads: [3][]u16 = undefined;
+    for (roles, 0..) |_, ri| {
+        const rows: usize = if (ri == 2) hidden else inter;
+        const cols: usize = if (ri == 2) inter else hidden;
+        const w = try t.allocator.alloc(u16, rows * cols);
+        for (w, 0..) |*v, i| v.* = @intCast((i / cols) * 10 + i % cols + ri * 80);
+        payloads[ri] = w;
+    }
+    defer for (payloads) |w| t.allocator.free(w);
+
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(t.allocator);
+    try hdr.appendSlice(t.allocator, "{");
+    var at: u64 = 0;
+    for (roles, 0..) |role, ri| {
+        const rows: usize = if (ri == 2) hidden else inter;
+        const cols: usize = if (ri == 2) inter else hidden;
+        if (ri != 0) try hdr.appendSlice(t.allocator, ",");
+        try hdr.print(t.allocator, "\"model.language_model.layers.0.mlp.{s}.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ role, rows, cols, at, at + payloads[ri].len * 2 });
+        at += payloads[ri].len * 2;
+    }
+    try hdr.print(t.allocator, ",\"mtp.layers.0.mlp.gate_proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ inter, hidden, payloads[0].len * 2 });
+    while (hdr.items.len % 8 != 0) try hdr.append(t.allocator, ' ');
+
+    var st_file = std.ArrayList(u8).empty;
+    defer st_file.deinit(t.allocator);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, hdr.items.len, .little);
+    try st_file.appendSlice(t.allocator, &len_buf);
+    try st_file.appendSlice(t.allocator, hdr.items);
+    for (payloads) |w| try st_file.appendSlice(t.allocator, std.mem.sliceAsBytes(w));
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3_5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st_file.items });
+    var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+    defer src.deinit();
+
+    const pub_gate = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(pub_gate);
+    const pub_up = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(pub_up);
+    const pub_down = try t.allocator.alloc(f32, inter * hidden);
+    defer t.allocator.free(pub_down);
+    try src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .gate, 0, hidden, inter, pub_gate);
+    try src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .up, 0, hidden, inter, pub_up);
+    try src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .down, 0, inter, hidden, pub_down);
+
+    for (0..hidden) |i| for (0..inter) |o| {
+        const gate_word: u32 = @as(u32, @intCast(o * 10 + i)) << 16;
+        const up_word: u32 = @as(u32, @intCast(o * 10 + i + 80)) << 16;
+        try t.expectEqual(@as(f32, @bitCast(gate_word)), pub_gate[i * inter + o]);
+        try t.expectEqual(@as(f32, @bitCast(up_word)), pub_up[i * inter + o]);
+    };
+    for (0..inter) |i| for (0..hidden) |o| {
+        const want_word: u32 = @as(u32, @intCast(o * 10 + i + 160)) << 16;
+        try t.expectEqual(@as(f32, @bitCast(want_word)), pub_down[i * hidden + o]);
+    };
+
+    try t.expectError(error.ExpertIndexUnsupported, src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .gate, 1, hidden, inter, pub_gate));
+    try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .qwen3_5, 0, false, .gate, 0, inter, hidden, pub_gate));
+    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .qwen3_5, 1, false, .gate, 0, hidden, inter, pub_gate));
+    try src.readExpertPublic(t.allocator, .qwen3_5, 0, true, .gate, 0, hidden, inter, pub_gate);
+    for (0..hidden) |i| for (0..inter) |o| {
+        const want: f32 = @bitCast(@as(u32, @intCast(o * 10 + i)) << 16);
+        try t.expectEqual(want, pub_gate[i * inter + o]);
+    };
 }

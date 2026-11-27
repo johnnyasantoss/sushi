@@ -104,6 +104,8 @@ test {
     _ = @import("vision_common.zig");
     _ = @import("ssm_cache.zig");
     _ = @import("row_store.zig");
+    _ = @import("gdn.zig");
+    _ = @import("gdn_decode.zig");
     _ = @import("nax_gate.zig");
     _ = @import("attn_kernels.zig");
     _ = @import("verify_qmm.zig");

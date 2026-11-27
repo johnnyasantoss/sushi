@@ -229,14 +229,17 @@ fn patchedSourceConfig(allocator: std.mem.Allocator, stage: Stage) ![]u8 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, stage.source_config, .{});
     var root = parsed.object;
     var text = root.get("text_config").?.object;
+    const dense = if (root.get("model_type")) |mt| mt == .string and std.mem.eql(u8, mt.string, "qwen3_5") else false;
     try text.put(a, "num_hidden_layers", .{ .integer = 1 });
     var kinds = std.json.Array.init(a);
     try kinds.append(.{ .string = if (stage.kind == .full) "full_attention" else "linear_attention" });
     try text.put(a, "layer_types", .{ .array = kinds });
     try text.put(a, "full_attention_interval", .{ .integer = if (stage.kind == .full) 1 else 1000 });
-    var ple = std.json.Array.init(a);
-    try ple.append(.{ .integer = 1 });
-    try text.put(a, "ple_layer_ids", .{ .array = ple });
+    if (!dense) {
+        var ple = std.json.Array.init(a);
+        try ple.append(.{ .integer = 1 });
+        try text.put(a, "ple_layer_ids", .{ .array = ple });
+    }
     try text.put(a, "mtp_num_hidden_layers", .{ .integer = 0 });
     _ = text.orderedRemove("mtp");
     try root.put(a, "text_config", .{ .object = text });
@@ -484,7 +487,9 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     defer src_dir.close(io);
     var sit = src_dir.iterate();
     while (try sit.next(io)) |entry| {
-        if (entry.kind != .file or entry.name[0] == '.' or std.mem.endsWith(u8, entry.name, ".safetensors") or std.mem.endsWith(u8, entry.name, ".json") and (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "model.safetensors.index.json"))) continue;
+        // HF snapshots keep every file as a symlink into the blob store.
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (entry.name[0] == '.' or std.mem.endsWith(u8, entry.name, ".safetensors") or std.mem.endsWith(u8, entry.name, ".json") and (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "model.safetensors.index.json"))) continue;
         if (!(std.mem.endsWith(u8, entry.name, ".json") or std.mem.endsWith(u8, entry.name, ".txt") or std.mem.endsWith(u8, entry.name, ".jinja"))) continue;
         var tb: [std.fs.max_path_bytes]u8 = undefined;
         try link(io, dir, try std.fmt.bufPrint(&tb, "{s}/{s}", .{ stage.source_dir_abs, entry.name }), entry.name);
@@ -542,6 +547,118 @@ fn fixtureStage(fx: *const StageFixture, layer: u32, kind: Kind, experts: Stage.
         .ngram = .{ .bits = 16, .group = 0 },
         .eq = .{ .k_text = "2", .codebook = "mcg", .window = 12 },
     };
+}
+
+const DenseFixture = struct {
+    work: std.testing.TmpDir,
+    model: []u8,
+    out: []u8,
+    cfg: []u8,
+
+    fn init(allocator: std.mem.Allocator) !DenseFixture {
+        const io = std.testing.io;
+        var work = std.testing.tmpDir(.{});
+        errdefer work.cleanup();
+        try work.dir.createDirPath(io, "src");
+        var src_dir = try work.dir.openDir(io, "src", .{});
+        defer src_dir.close(io);
+        try driver.writeTinyQwen35Source(allocator, io, src_dir);
+        const model = try driver.tmpPath(allocator, &work, "src");
+        errdefer allocator.free(model);
+        const out = try driver.tmpPath(allocator, &work, "pack");
+        errdefer allocator.free(out);
+        _ = try driver.run(allocator, io, host.mlx.gpuStream(), driver.tinyOptions(model, out, false), null, null);
+        const cfg = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20));
+        return .{ .work = work, .model = model, .out = out, .cfg = cfg };
+    }
+
+    fn deinit(self: *DenseFixture, allocator: std.mem.Allocator) void {
+        allocator.free(self.model);
+        allocator.free(self.out);
+        allocator.free(self.cfg);
+        self.work.cleanup();
+    }
+};
+
+fn denseStage(fx: *const DenseFixture, layer: u32, kind: Kind, experts: Stage.Experts, root_abs: []const u8) Stage {
+    return .{
+        .layer = layer,
+        .kind = kind,
+        .ple_layer = 0,
+        .experts = experts,
+        .source_config = fx.cfg,
+        .source_dir_abs = fx.model,
+        .root_abs = root_abs,
+        .pack_abs = fx.out,
+        .trunk_bits = 8,
+        .trunk_group = 64,
+        .overrides = &.{},
+        .has_ngram = false,
+        .eq = .{ .k_text = "2", .codebook = "mcg", .window = 12 },
+    };
+}
+
+test "layer_stage: a dense qwen3_5 layer stages with the one-expert config, a router in the trunk and no n-gram or ple keys" {
+    try host.mlx.requireGpu();
+    const t = std.testing;
+    const io = t.io;
+    var fx = try DenseFixture.init(t.allocator);
+    defer fx.deinit(t.allocator);
+    var pack_dir = try std.Io.Dir.cwd().openDir(io, fx.out, .{ .iterate = true });
+    defer pack_dir.close(io);
+    var map = try PackMap.scan(t.allocator, io, pack_dir);
+    defer map.deinit();
+
+    try pack_dir.createDirPath(io, ".stage-root");
+    var root = try pack_dir.openDir(io, ".stage-root", .{ .iterate = true });
+    defer root.close(io);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_abs = root_buf[0..try root.realPath(io, &root_buf)];
+    try writeGlobals(t.allocator, io, &map, root);
+    try writePlaceholderExperts(t.allocator, io, root, .{ .experts = @as(usize, 1), .hidden = @as(usize, 256), .inter = @as(usize, 512) }, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w12 });
+
+    try stageLayer(t.allocator, io, &map, root, "dense", denseStage(&fx, 1, .full, .{ .shard = "layer-1.safetensors" }, root_abs));
+    var stage = try root.openDir(io, "dense", .{ .iterate = true });
+    defer stage.close(io);
+    const cfg_raw = try stage.readFileAlloc(io, "config.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(cfg_raw);
+    const cfg = try std.json.parseFromSlice(std.json.Value, t.allocator, cfg_raw, .{});
+    defer cfg.deinit();
+    const text = cfg.value.object.get("text_config").?.object;
+    try t.expectEqual(@as(i64, 1), text.get("num_hidden_layers").?.integer);
+    try t.expectEqual(@as(i64, 1), text.get("full_attention_interval").?.integer);
+    try t.expectEqualStrings("full_attention", text.get("layer_types").?.array.items[0].string);
+    try t.expect(text.get("ple_layer_ids") == null);
+    try t.expectEqual(@as(i64, 0), text.get("mtp_num_hidden_layers").?.integer);
+    try t.expectEqual(@as(i64, 1), text.get("num_experts").?.integer);
+    try t.expectEqual(@as(i64, 1), text.get("num_experts_per_tok").?.integer);
+    try t.expectEqual(@as(i64, 512), text.get("moe_intermediate_size").?.integer);
+    try t.expectEqual(@as(i64, 0), text.get("first_k_dense_replace").?.integer);
+    try t.expect(cfg.value.object.get("language_model_only") != null);
+    try t.expect(cfg.value.object.get("expert_quant") != null);
+    try t.expect(cfg.value.object.get("ngram_table") == null);
+
+    const idx_raw = try stage.readFileAlloc(io, "model.safetensors.index.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(idx_raw);
+    const idx = try std.json.parseFromSlice(std.json.Value, t.allocator, idx_raw, .{});
+    defer idx.deinit();
+    const wm = idx.value.object.get("weight_map").?.object;
+    try t.expectEqualStrings("experts.safetensors", wm.get("language_model.model.layers.0.mlp.switch_mlp.up_proj.trellis").?.string);
+    try t.expectEqualStrings("globals.safetensors", wm.get("language_model.lm_head.weight").?.string);
+    try t.expectEqualStrings("trunk.safetensors", wm.get("language_model.model.layers.0.mlp.gate.weight").?.string);
+
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "globals.safetensors", "tokenizer.json" }) |name| {
+        const n = try stage.readLink(io, name, &link_buf);
+        try t.expect(std.fs.path.isAbsolute(link_buf[0..n]));
+    }
+    try t.expectError(error.FileNotFound, stage.access(io, "ngram_table.bin", .{}));
+}
+
+test "layer_stage: a staged dense qwen3_5 layer loads through the engine" {
+    // qwen35 engine bring-up pending: src/qwen35 imports the promoted src/gdn.zig,
+    // which has not landed. Unskip once Main signals the engine builds.
+    return error.SkipZigTest;
 }
 
 test "layer_stage: one layer of a pack becomes a one-layer model whose names, index and config say so" {

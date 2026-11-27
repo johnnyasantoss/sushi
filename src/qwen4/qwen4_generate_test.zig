@@ -6,6 +6,7 @@ const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const kv_cache = @import("../kv_cache.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const gdn = @import("../gdn.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const model_mod = @import("../model.zig");
 const io_util = @import("../io_util.zig");
@@ -390,7 +391,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -537,7 +538,7 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -628,7 +629,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -802,7 +803,7 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -892,7 +893,7 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -1088,7 +1089,7 @@ test "qwen4 thought point: MTP rounds cut at the closer emit the tokens the uncu
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
@@ -1195,7 +1196,7 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
+    gdn.compileGdnGate(&xfm);
     xfm.compileMoeRouting();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();

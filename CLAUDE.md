@@ -61,6 +61,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`); `engine
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, trimming, SSD tier, SSD-first, checkouts, spec state |
 | [docs/engine-kernels.md](docs/engine-kernels.md) | decode/MoE/prefill/verify kernels, NAX/MPP pitfalls, proving and timing a kernel |
 | [docs/engine-own-forward.md](docs/engine-own-forward.md) | the engine of our own (`src/tensor/`): the stream seam, lending and importing, in-place appends, Metal rules, the kernel table against MLX, load warm |
+| [docs/engine-gdn.md](docs/engine-gdn.md) | the shared GatedDeltaNet block: `gdn.zig`, `Trunk.gdn_scratch`, pipelined-route arming, diag decoupling |
 | [docs/engine-mlx-gotchas.md](docs/engine-mlx-gotchas.md) | MLX errors, dtype promotion, barriers, views vs copies, allocator, Zig/tokenizer traps |
 | [docs/engine-memory-admission.md](docs/engine-memory-admission.md) | Metal OOM, preflight, auto-context, prefill chunk, admission |
 | [docs/bill_redesign.md](docs/bill_redesign.md) | the static Cooler bill's masterplan: plans recorded from the forward, one arena at offsets, storage-owned state, the ledger, the build order and spikes; Hy4 pilot for 1.8.0 |

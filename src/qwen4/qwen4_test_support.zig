@@ -4,7 +4,6 @@ const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const std = @import("std");
-const gdn_decode = @import("gdn_decode.zig");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -206,48 +205,7 @@ pub fn expectRowsByteEqual(alloc: std.mem.Allocator, s: mlx.mlx_stream, a: mlx.m
 
 /// The solo MTP verify: capture armed, PLE deferred, one `forwardWithCaptureAll`, flush
 /// after. `forwardRowAxisVerify` at one row must match it.
-pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.mlx_array {
-    if (entry.spec_state_seq.ctx == null and entry.spec_replay.held()) {
-        // A replaying verify: the state after every accepted prefix, rebuilt, then the final state.
-        const rows = mlx.getShape(entry.spec_conv_input)[1] - 3;
-        var parts: [gdn_decode.MAX_SEQ]mlx.mlx_array = undefined;
-        var built: usize = 0;
-        defer for (parts[0..built]) |part| {
-            _ = mlx.mlx_array_free(part);
-        };
-        var i: c_int = 1;
-        while (i < rows) : (i += 1) {
-            const state = try gdn_decode.replayState(entry.spec_replay, entry.spec_conv_input, i, s);
-            defer _ = mlx.mlx_array_free(state);
-            parts[built] = mlx.mlx_array_new();
-            built += 1;
-            try mlx.check(mlx.mlx_expand_dims(&parts[built - 1], state, 0, s));
-        }
-        parts[built] = mlx.mlx_array_new();
-        built += 1;
-        try mlx.check(mlx.mlx_expand_dims(&parts[built - 1], entry.ssm_state, 0, s));
-        return Trunk.concatAxis0(s, parts[0..built]);
-    }
-    const shape = mlx.getShape(entry.spec_state_seq);
-    if (shape.len != 5 or shape[0] < 1) return error.SpecCaptureShape;
-    var final = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(final);
-    try mlx.check(mlx.mlx_expand_dims(&final, entry.ssm_state, 0, s));
-    if (shape[0] == 1) {
-        const whole = final;
-        final = mlx.mlx_array_new();
-        return whole;
-    }
-    var prefix = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prefix);
-    var stop: [5]c_int = undefined;
-    @memcpy(&stop, shape);
-    stop[0] -= 1;
-    const start: [5]c_int = @splat(0);
-    const stride: [5]c_int = @splat(1);
-    try mlx.check(mlx.mlx_slice(&prefix, entry.spec_state_seq, &start, 5, &stop, 5, &stride, 5, s));
-    return Trunk.concatAxis0(s, &.{ prefix, final });
-}
+pub const logicalSsmCapture = @import("../gdn_decode.zig").logicalSsmCapture;
 
 pub fn rollbackRowToAccepted(sl: *Qwen4TestSlot, accepted: u32, verify_len: u32, off_snap: usize, step_snap: usize, s: mlx.mlx_stream) !void {
     const accepted_len: usize = 1 + @as(usize, accepted);

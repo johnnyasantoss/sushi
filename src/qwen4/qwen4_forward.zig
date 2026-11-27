@@ -13,7 +13,7 @@ const Linear = linear_mod.Linear;
 const layer_weights = @import("../layer_weights.zig");
 const bindLinears = layer_weights.bindLinears;
 const moe_gqmv = @import("../moe_gqmv.zig");
-const qwen4_gdn = @import("qwen4_gdn.zig");
+const gdn = @import("../gdn.zig");
 const Trunk = trunk_mod.Trunk;
 const sliceBatchRows = Trunk.sliceBatchRows;
 const std = @import("std");
@@ -102,7 +102,6 @@ const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
 const fusedSdpaPrefill = trunk_mod.fusedSdpaPrefill;
 const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
-const gdnGateChain = qwen4_gdn.gdnGateChain;
 const initMoeLayers = trunk_mod.initMoeLayers;
 const layerCap = trunk_mod.layerCap;
 const loadHcWeights = trunk_mod.loadHcWeights;
@@ -312,44 +311,6 @@ pub const Qwen4Mtp = struct {
         if (self.rerank) |*rc| rc.deinit();
     }
 };
-
-/// Compile the GatedDeltaNet gating chain (astype→exp→add→astype→exp→log1p→
-/// multiply→negative→exp→astype, ~10 dispatches) into one fused kernel, at the dtype
-/// `config.gdnGateDtype()` holds when the first call traces it.
-/// shapeless=true: pure elementwise chain, same trace for any [B,S,Hv].
-pub fn compileGdnGate(self: *Trunk) void {
-    const raw_closure = mlx.mlx_closure_new_func_payload(
-        &gdnGateClosureCallback,
-        @ptrCast(self),
-        null,
-    );
-    var compiled = mlx.mlx_closure{ .ctx = null };
-    const rc = mlx.mlx_compile(&compiled, raw_closure, true);
-    _ = mlx.mlx_closure_free(raw_closure);
-    if (rc == 0 and compiled.ctx != null) {
-        self.arch_state.qwen4.compiled_gdn_gate = compiled;
-        log.info("GDN gate compiled (kernel fusion enabled), g {s}\n", .{@tagName(self.config.gdnGateDtype())});
-    }
-}
-
-pub fn gdnGateClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    var A_log = mlx.mlx_array_new();
-    if (mlx.mlx_vector_array_get(&A_log, input, 0) != 0) return -1;
-    defer _ = mlx.mlx_array_free(A_log);
-    var a = mlx.mlx_array_new();
-    if (mlx.mlx_vector_array_get(&a, input, 1) != 0) return -1;
-    defer _ = mlx.mlx_array_free(a);
-    var dt_bias = mlx.mlx_array_new();
-    if (mlx.mlx_vector_array_get(&dt_bias, input, 2) != 0) return -1;
-    defer _ = mlx.mlx_array_free(dt_bias);
-
-    const g = gdnGateChain(A_log, a, dt_bias, self.config.gdnGateDtype(), self.s) catch return -1;
-    const out_arr = [_]mlx.mlx_array{g};
-    res.* = mlx.mlx_vector_array_new_data(&out_arr, 1);
-    _ = mlx.mlx_array_free(g);
-    return 0;
-}
 
 /// qwen4_exp: compile the four hyper-connection elementwise tails.
 pub fn compileQwen4Hc(self: *Trunk) void {
@@ -2759,7 +2720,7 @@ pub fn verifyRowsJoined(
             .gdn => blk: {
                 const values = try projections.slice(self.s, offset, widths[i]);
                 self.fwd_gen = generation;
-                break :blk try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], !decode, values, true);
+                break :blk try gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], !decode, values, true);
             },
         };
         offset += widths[i];
@@ -2862,7 +2823,7 @@ pub fn gatedDeltaNet(
     seq_len: c_int,
     is_prefill: bool,
 ) !mlx.mlx_array {
-    return qwen4_gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+    return gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
 }
 
 pub const DeferredQwenMoe = struct {
@@ -2945,10 +2906,20 @@ pub fn evalQwen4MtpResident(mtp_head: *const Qwen4Mtp) !void {
 pub const Standin = packed struct(u16) { gdn: bool = false, attn: bool = false, mlp: bool = false, gdn_recur: bool = false, gdn_proj: bool = false, attn_qsa: bool = false, attn_sdpa: bool = false, hc: bool = false, moe_shared: bool = false, moe_router: bool = false, moe_gateup: bool = false, moe_down: bool = false, _pad: u4 = 0 };
 
 pub var standin_cached: ?Standin = null;
+var gdn_check_env_cached: ?bool = null;
 
 pub var qwen4_standin_override: ?Standin = null;
 
 pub fn qwen4Standin() Standin {
+    const v = qwen4StandinResolved();
+    // The shared GDN block is arch-agnostic: its stand-in and check-diag arms
+    // are armed here from this arch's own knobs.
+    if (v.gdn_recur) gdn.gdn_standin_recur = true;
+    if (diagEnvOnCached(&gdn_check_env_cached, "QWEN4_GDN_CHECK")) gdn.gdnCheckDiagOn(true);
+    return v;
+}
+
+fn qwen4StandinResolved() Standin {
     if (qwen4_standin_override) |v| return v;
     if (standin_cached) |v| return v;
     var v = Standin{};
@@ -4086,8 +4057,12 @@ const StreamDeferredRig = struct {
     pub fn deinit(self: *StreamDeferredRig) void {
         const x = self.fx.xfm();
         for (self.arrays[0..self.count]) |a| _ = mlx.mlx_array_free(a);
-        inline for (.{ "gdn_q_scale", "gdn_k_scale", "gdn_eps", "gdn_ones_w" }) |name|
-            if (@field(x.arch_state.qwen4, name)) |a| { _ = mlx.mlx_array_free(a); };
+        // The GDN decode constants moved onto the shared Trunk.gdn_scratch
+        // (src/gdn.zig) with the qwen35 promotion; free the live ones here.
+        const g = x.gdn_scratch;
+        for ([_]*const ?mlx.mlx_array{ &g.q_scale, &g.k_scale, &g.eps, &g.ones_w }) |f| {
+            if (f.*) |a| _ = mlx.mlx_array_free(a);
+        }
         if (x.ones_hidden) |a| _ = mlx.mlx_array_free(a);
         _ = mlx.mlx_array_free(x.one);
         self.fx.deinit();
@@ -4173,8 +4148,8 @@ pub fn forwardMoeBatchedDecode(
 ) ![]mlx.mlx_array {
     const N: c_int = @intCast(next_tokens.len);
     std.debug.assert(next_tokens.len == ctxs.len);
-    if (!qwen4_gdn.gdn_batched_logged) {
-        qwen4_gdn.gdn_batched_logged = true;
+    if (!gdn.gdn_batched_logged) {
+        gdn.gdn_batched_logged = true;
         log.info("[batched] gdn batched decode engaged (slots={d})\n", .{next_tokens.len});
     }
     // [N,1] tokens.

@@ -40,6 +40,7 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 pub const Info = struct {
+    arch: source.Arch,
     pack_dir: std.Io.Dir,
     pack_abs: []const u8,
     source_dir_abs: []const u8,
@@ -234,7 +235,7 @@ pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers:
     return out;
 }
 
-pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: *const source.SafetensorsSource) !Geometry {
+pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, arch: source.Arch, src: *const source.SafetensorsSource) !Geometry {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return error.SourceConfigInvalid;
     defer parsed.deinit();
     if (parsed.value != .object) return error.SourceConfigInvalid;
@@ -242,6 +243,15 @@ pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: 
     const text_v = root.get("text_config") orelse return error.SourceConfigInvalid;
     if (text_v != .object) return error.SourceConfigInvalid;
     const text = text_v.object;
+    if (arch == .qwen3_5) {
+        return .{
+            .layers = @intCast(try textConfigInt(text, "num_hidden_layers")),
+            .experts = 1,
+            .hidden = try textConfigInt(text, "hidden_size"),
+            .inter = try textConfigInt(text, "intermediate_size"),
+            .mtp = false,
+        };
+    }
     const mtp_layers: usize = if (text.get("mtp_num_hidden_layers")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
     var key: [128]u8 = undefined;
     const has_mtp = mtp_layers > 0 and src.tensors.contains(try std.fmt.bufPrint(&key, "mtp.layers.0.mlp.experts.gate_up_proj", .{}));
@@ -471,7 +481,7 @@ pub fn run(
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
     const arch = try source.identifySourceDir(allocator, io, src_dir);
-    if (arch != .qwen4_exp) return error.ArchitectureNotConvertible;
+    if (arch != .qwen4_exp and arch != .qwen3_5) return error.ArchitectureNotConvertible;
     switch (opts.trunk) {
         .stored => if (opts.trunk_from == null) return error.TrunkFromMissing,
         .rtn => if (opts.trunk_from != null) return error.TrunkModeConflict,
@@ -489,7 +499,7 @@ pub fn run(
     defer src.deinit();
     const config_json = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20));
     defer allocator.free(config_json);
-    const geom = try readGeometry(allocator, config_json, &src);
+    const geom = try readGeometry(allocator, config_json, arch, &src);
 
     var ceiling = opts.rate;
     if (!encode.runnableRate(opts.rate) or !encode.searchable(opts.dec, opts.rate)) return error.RateUnsupported;
@@ -580,7 +590,7 @@ pub fn run(
         }
     } else if (!progress.trunk_done) {
         say(sink, "trunk: writing affine {d}-bit shards", .{trunk_bits});
-        var trunk = try pack.writeQwenTrunk(allocator, io, out, &src, trunk_bits, trunk_group, perms);
+        var trunk = try pack.writeQwenTrunk(allocator, io, out, &src, .{ .arch = arch, .layers = geom.layers, .hidden = geom.hidden }, trunk_bits, trunk_group, perms);
         defer trunk.deinit();
         const stored = try allocator.alloc(OverrideJson, trunk.overrides.items.len);
         defer allocator.free(stored);
@@ -631,7 +641,7 @@ pub fn run(
         provenance_buf[provenance_len] = .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{opts.pin_pass}) };
         provenance_len += 1;
     }
-    const policy = convert.Policy{ .rate = opts.rate, .dec = opts.dec, .min_rows = opts.min_rows, .batch = opts.batch, .factor_precision = opts.factor_precision, .pin_pass = opts.pin_pass, .provenance = provenance_buf[0..provenance_len] };
+    const policy = convert.Policy{ .rate = opts.rate, .dec = opts.dec, .arch = arch, .min_rows = opts.min_rows, .batch = opts.batch, .factor_precision = opts.factor_precision, .pin_pass = opts.pin_pass, .provenance = provenance_buf[0..provenance_len] };
     const geometry = convert.Geometry{ .experts = geom.experts, .hidden = geom.hidden, .inter = geom.inter };
 
     var out_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -640,6 +650,7 @@ pub fn run(
     defer allocator.free(kinds);
     if (calibrator) |c| {
         try c.prepare(c.ctx, .{
+            .arch = arch,
             .pack_dir = out,
             .pack_abs = out_abs,
             .source_dir_abs = opts.model_dir,
@@ -666,7 +677,10 @@ pub fn run(
     var any_experts = false;
     while (layer < geom.layers) : (layer += 1) {
         var kb: [128]u8 = undefined;
-        const probe = try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer});
+        const probe = switch (arch) {
+            .qwen3_5 => try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
+            else => try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer}),
+        };
         if (!src.tensors.contains(probe)) continue;
         any_experts = true;
         var name_buf: [64]u8 = undefined;
@@ -897,6 +911,44 @@ pub fn tinyOptions(model_dir: []const u8, out_dir: []const u8, again: bool) Opti
         .trunk = .rtn,
         .pin_pass = encode.full_pin_pass,
     };
+}
+
+/// A dense Qwen3.8-27B stand-in: two full-attention layers (no GDN, no vision, no MTP),
+/// hidden 256, intermediate 512, every dense MLP a plain 2-D weight.
+pub fn writeTinyQwen35Source(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    const cfg =
+        \\{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":2,"hidden_size":256,"intermediate_size":512,"layer_types":["full_attention","full_attention"],"full_attention_interval":4}}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+    try dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+    const specs = [_]pack.fixture.Spec{
+        .{ .name = "model.language_model.embed_tokens.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.norm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "lm_head.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.0.input_layernorm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.0.post_attention_layernorm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.0.self_attn.q_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.0.self_attn.k_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.0.self_attn.v_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.0.self_attn.o_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.0.self_attn.q_norm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.0.self_attn.k_norm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.0.mlp.gate_proj.weight", .dtype = "BF16", .shape = &.{ 512, 256 } },
+        .{ .name = "model.language_model.layers.0.mlp.up_proj.weight", .dtype = "BF16", .shape = &.{ 512, 256 } },
+        .{ .name = "model.language_model.layers.0.mlp.down_proj.weight", .dtype = "BF16", .shape = &.{ 256, 512 } },
+        .{ .name = "model.language_model.layers.1.input_layernorm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.1.post_attention_layernorm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.1.self_attn.q_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.1.self_attn.k_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.1.self_attn.v_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.1.self_attn.o_proj.weight", .dtype = "BF16", .shape = &.{ 256, 256 } },
+        .{ .name = "model.language_model.layers.1.self_attn.q_norm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.1.self_attn.k_norm.weight", .dtype = "BF16", .shape = &.{256} },
+        .{ .name = "model.language_model.layers.1.mlp.gate_proj.weight", .dtype = "BF16", .shape = &.{ 512, 256 } },
+        .{ .name = "model.language_model.layers.1.mlp.up_proj.weight", .dtype = "BF16", .shape = &.{ 512, 256 } },
+        .{ .name = "model.language_model.layers.1.mlp.down_proj.weight", .dtype = "BF16", .shape = &.{ 256, 512 } },
+    };
+    try pack.fixture.write(allocator, io, dir, &specs);
 }
 
 pub fn tmpPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) ![]u8 {
@@ -1784,4 +1836,95 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
         energy += w * w;
     }
     try t.expect(energy > 0 and err / energy < 1e-4);
+}
+
+test "driver: a tiny dense Qwen3.8-27B source becomes a pack of E=1 banks with a synthesized router and the one-expert config" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const io = t.io;
+    var work = t.tmpDir(.{});
+    defer work.cleanup();
+    try work.dir.createDirPath(io, "src");
+    var src_dir = try work.dir.openDir(io, "src", .{});
+    defer src_dir.close(io);
+    try writeTinyQwen35Source(t.allocator, io, src_dir);
+    const model = try tmpPath(t.allocator, &work, "src");
+    defer t.allocator.free(model);
+    const out_path = try tmpPath(t.allocator, &work, "pack");
+    defer t.allocator.free(out_path);
+
+    var fake = Fake{};
+    defer fake.deinit();
+    const summary = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), fake.calibrator(), null);
+    try t.expectEqual(@as(usize, 2), summary.layers_written);
+    try t.expect(!summary.mtp_written);
+    const info = fake.info.?;
+    try t.expectEqual(source.Arch.qwen3_5, info.arch);
+    try t.expectEqual(@as(usize, 1), info.geom.experts);
+    try t.expectEqual(@as(usize, 256), info.geom.hidden);
+    try t.expectEqual(@as(usize, 512), info.geom.inter);
+    try t.expectEqual(@as(u32, 0), info.ple_layer);
+    try t.expect(!info.has_ngram);
+    try t.expectEqualSlices(bool, &.{ true, true }, info.layer_full);
+
+    var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    for ([_][]const u8{ "config.json", "model.safetensors.index.json", "layer-0.safetensors", "layer-1.safetensors", "model-trunk-00000.safetensors", "tokenizer.json" }) |n| {
+        try pack_dir.access(io, n, .{});
+    }
+    try t.expectError(error.FileNotFound, pack_dir.access(io, "ngram_table.bin", .{}));
+    try t.expectError(error.FileNotFound, pack_dir.access(io, "mtp-0.safetensors", .{}));
+    try t.expectError(error.FileNotFound, pack_dir.access(io, progress_name, .{}));
+
+    const idx_raw = try pack_dir.readFileAlloc(io, "model.safetensors.index.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(idx_raw);
+    const idx = try std.json.parseFromSlice(std.json.Value, t.allocator, idx_raw, .{});
+    defer idx.deinit();
+    const wm = idx.value.object.get("weight_map").?.object;
+    try t.expectEqualStrings("layer-1.safetensors", wm.get("language_model.model.layers.1.mlp.switch_mlp.up_proj.trellis").?.string);
+    try t.expectEqualStrings("model-trunk-00000.safetensors", wm.get("language_model.model.layers.0.mlp.gate.weight").?.string);
+    try t.expectEqualStrings("model-trunk-00000.safetensors", wm.get("language_model.model.layers.1.mlp.gate.weight").?.string);
+    try t.expect(wm.get("language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.suh") == null);
+
+    const cfg_raw = try pack_dir.readFileAlloc(io, "config.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(cfg_raw);
+    const cfg = try std.json.parseFromSlice(std.json.Value, t.allocator, cfg_raw, .{});
+    defer cfg.deinit();
+    try t.expectEqualStrings("qwen3_5", cfg.value.object.get("model_type").?.string);
+    const text = cfg.value.object.get("text_config").?.object;
+    try t.expectEqual(@as(i64, 1), text.get("num_experts").?.integer);
+    try t.expectEqual(@as(i64, 1), text.get("num_experts_per_tok").?.integer);
+    try t.expectEqual(@as(i64, 512), text.get("moe_intermediate_size").?.integer);
+    try t.expectEqual(@as(i64, 0), text.get("first_k_dense_replace").?.integer);
+    try t.expectEqual(@as(i64, 0), text.get("mtp_num_hidden_layers").?.integer);
+    try t.expect(cfg.value.object.get("ngram_table") == null);
+    const eq = cfg.value.object.get("expert_quant").?.object;
+    try t.expectEqualStrings("exl3", eq.get("format").?.string);
+    try t.expect(cfg.value.object.get("quantization") != null);
+    try t.expectEqualStrings("sushi-encoder-test", eq.get("encoder").?.string);
+
+    const trunk_raw = try pack_dir.readFileAlloc(io, "model-trunk-00000.safetensors", t.allocator, .limited(1 << 24));
+    defer t.allocator.free(trunk_raw);
+    var trunk_file = try st.parse(t.allocator, trunk_raw);
+    defer trunk_file.deinit(t.allocator);
+    for ([_][]const u8{ "language_model.model.layers.0.mlp.gate.weight", "language_model.model.layers.1.mlp.gate.weight" }) |router| {
+        const r = trunk_file.tensors.get(router).?;
+        try t.expectEqualSlices(usize, &.{ 1, 256 }, r.shape);
+        try t.expectEqualStrings("BF16", r.dtype);
+        for (st.slice(u16, r)) |w| try t.expectEqual(@as(u16, 0), w);
+    }
+    try t.expect(trunk_file.tensors.get("language_model.model.layers.0.mlp.gate_proj.scales") == null);
+
+    const layer_raw = try pack_dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
+    defer t.allocator.free(layer_raw);
+    var layer_file = try st.parse(t.allocator, layer_raw);
+    defer layer_file.deinit(t.allocator);
+    try t.expectEqualStrings("exl3", layer_file.metadata.get("format").?);
+    for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+        var key: [160]u8 = undefined;
+        const trellis = layer_file.tensors.get(try std.fmt.bufPrint(&key, "language_model.model.layers.0.mlp.switch_mlp.{s}.trellis", .{proj})).?;
+        try t.expectEqualSlices(usize, &.{ 1, if (std.mem.eql(u8, proj, "down_proj")) @as(usize, 32) else 16, if (std.mem.eql(u8, proj, "down_proj")) @as(usize, 16) else 32, 32 }, trellis.shape);
+        try t.expectEqualSlices(usize, &.{ 1, if (std.mem.eql(u8, proj, "down_proj")) @as(usize, 512) else 256 }, layer_file.tensors.get(try std.fmt.bufPrint(&key, "language_model.model.layers.0.mlp.switch_mlp.{s}.suh", .{proj})).?.shape);
+    }
+    try t.expectError(error.OutputNotEmpty, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), null, null));
 }
