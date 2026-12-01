@@ -258,7 +258,7 @@ const shared =
     \\  --wired-margin-gib <n>
     \\                      How far under iogpu.wired_limit_mb a plan may
     \\                        reach (default:
-    ++ std.fmt.comptimePrint(" {d}, integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
+++ std.fmt.comptimePrint(" {d}, integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
     \\                      LOSSY, streamed packs only (default: 0 = off,
     \\                        exact routing). A routed expert missing from the
