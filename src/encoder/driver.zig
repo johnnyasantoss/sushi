@@ -656,7 +656,7 @@ pub fn run(
         provenance_buf[provenance_len] = .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{opts.pin_pass}) };
         provenance_len += 1;
     }
-    const policy = convert.Policy{ .rate = opts.rate, .dec = opts.dec, .min_rows = opts.min_rows, .batch = opts.batch, .factor_precision = opts.factor_precision, .pin_pass = opts.pin_pass, .provenance = provenance_buf[0..provenance_len] };
+    const policy = convert.Policy{ .rate = opts.rate, .dec = opts.dec, .arch = arch, .min_rows = opts.min_rows, .batch = opts.batch, .factor_precision = opts.factor_precision, .pin_pass = opts.pin_pass, .provenance = provenance_buf[0..provenance_len] };
     const geometry = convert.Geometry{ .experts = geom.experts, .hidden = geom.hidden, .inter = geom.inter };
 
     var out_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -950,7 +950,7 @@ pub fn tinyOptions(model_dir: []const u8, out_dir: []const u8, again: bool) Opti
 /// MXFP8 — plus the trunk, vision and MTP sidecar the pack's rules are keyed on.
 pub fn writeTinyInkling2Source(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     const cfg =
-        \\{"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text","num_hidden_layers":2,"hidden_size":128,"intermediate_size":128,"n_routed_experts":2,"num_experts_per_tok":1,"local_layer_ids":[0]}}
+        \\{"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text","num_hidden_layers":2,"hidden_size":128,"intermediate_size":128,"n_routed_experts":2,"num_experts_per_tok":1,"local_layer_ids":[0],"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0}}
     ;
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
     try dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });

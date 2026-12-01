@@ -122,6 +122,18 @@ fn configFloat(allocator: std.mem.Allocator, config: []const u8, key: []const u8
     };
 }
 
+/// Inkling-2's softcaps on the down projection's input (`text_config`), which its forward applies
+/// between the gate/up decode and the down projection; every other arch runs the plain SwiGLU.
+/// Declared caps must be finite and positive: an uncapped fallback would sum the down Hessian over
+/// activations the runtime never feeds it.
+fn softcapsFor(allocator: std.mem.Allocator, arch: source.Arch, config: []const u8) !?hessians.Softcaps {
+    if (arch != .inkling2) return null;
+    const beta = try configFloat(allocator, config, "mlp_gate_softcap");
+    const lin = try configFloat(allocator, config, "mlp_up_softcap");
+    if (!std.math.isFinite(beta) or !std.math.isFinite(lin) or beta <= 0 or lin <= 0) return error.SourceConfigInvalid;
+    return .{ .beta = beta, .lin = lin };
+}
+
 pub const TrunkError = struct { name: []u8, rel_err: f64 };
 
 /// Every trunk linear the staged layer runs, by the input it reads.
@@ -636,6 +648,8 @@ pub const Capture = struct {
             try self.logDrift(layer);
         }
         self.rows_h = try hessians.RowsHessians.init(self.allocator, self.hessianStream(), self.src, layer, false, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
+        self.rows_h.?.arch = info.arch;
+        self.rows_h.?.softcaps = try softcapsFor(self.allocator, info.arch, info.source_config);
         if (self.rows_f) |f| self.rows_h.?.xf = f.x;
         return self.rows_h.?.hessianSource();
     }
@@ -719,8 +733,13 @@ pub const Capture = struct {
         if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.s, self.rows.?));
         if (self.rows_f != null) try self.logDrift(layer);
         const hs = self.hessianStream();
+        const caps = try softcapsFor(self.allocator, info.arch, info.source_config);
         self.rows_h = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
+        self.rows_h.?.arch = info.arch;
+        self.rows_h.?.softcaps = caps;
         self.rows_hd = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.geom, self.rows_c.?.x, self.rows_c.?.ids, self.rows_c.?.topk);
+        self.rows_hd.?.arch = info.arch;
+        self.rows_hd.?.softcaps = caps;
         if (self.rows_f) |f| {
             self.rows_h.?.xf = f.x;
             self.rows_hd.?.xf = f.x;

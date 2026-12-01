@@ -1,10 +1,15 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const convert = @import("convert.zig");
+const driver = @import("driver.zig");
 const source = @import("source.zig");
 const stages_mod = @import("stages.zig");
 
 pub const Error = error{ HessianBadShape, HessianExpertOutOfRange } || std.mem.Allocator.Error;
+
+/// Inkling-2's softcaps on the down projection's input: gate `beta*tanh(g/beta)*sigmoid(g)`, up
+/// `lin*tanh(u/lin)`, their product the down projection reads (`moeSitu`'s contract).
+pub const Softcaps = struct { beta: f32, lin: f32 };
 
 pub const RowsHessians = struct {
     allocator: std.mem.Allocator,
@@ -24,6 +29,9 @@ pub const RowsHessians = struct {
     /// up clipped to +-limit, as DeepSeek-V4.1 runs them.
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
+    /// Inkling-2's softcaps on the down projection's input; null runs the plain SwiGLU, as every
+    /// other arch serves it.
+    softcaps: ?Softcaps = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -112,6 +120,7 @@ pub const RowsHessians = struct {
     }
 
     fn swiglu(self: *RowsHessians, g_in: mlx.mlx_array, u_in: mlx.mlx_array) !mlx.mlx_array {
+        if (self.softcaps) |c| return self.softcapSwiglu(g_in, u_in, c);
         var g = g_in;
         var u = u_in;
         var capped = mlx.mlx_array_new();
@@ -137,6 +146,43 @@ pub const RowsHessians = struct {
         var act = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(act);
         try mlx.check(mlx.mlx_multiply(&act, silu, u, self.s));
+        return act;
+    }
+
+    /// Inkling-2 softcaps both branches between the gate/up decode and the down projection:
+    /// `beta*tanh(g/beta)*sigmoid(g)` and `lin*tanh(u/lin)`, as `moeSitu`/`situSwiglu` run them.
+    fn softcapSwiglu(self: *RowsHessians, g_in: mlx.mlx_array, u_in: mlx.mlx_array, c: Softcaps) !mlx.mlx_array {
+        const beta = mlx.mlx_array_new_float(c.beta);
+        defer _ = mlx.mlx_array_free(beta);
+        const lin = mlx.mlx_array_new_float(c.lin);
+        defer _ = mlx.mlx_array_free(lin);
+        var gdiv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gdiv);
+        try mlx.check(mlx.mlx_divide(&gdiv, g_in, beta, self.s));
+        var gtanh = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gtanh);
+        try mlx.check(mlx.mlx_tanh(&gtanh, gdiv, self.s));
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, g_in, self.s));
+        var gmix = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gmix);
+        try mlx.check(mlx.mlx_multiply(&gmix, gtanh, sig, self.s));
+        var gcap = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gcap);
+        try mlx.check(mlx.mlx_multiply(&gcap, gmix, beta, self.s));
+        var udiv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(udiv);
+        try mlx.check(mlx.mlx_divide(&udiv, u_in, lin, self.s));
+        var utanh = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(utanh);
+        try mlx.check(mlx.mlx_tanh(&utanh, udiv, self.s));
+        var ucap = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ucap);
+        try mlx.check(mlx.mlx_multiply(&ucap, utanh, lin, self.s));
+        var act = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(act);
+        try mlx.check(mlx.mlx_multiply(&act, gcap, ucap, self.s));
         return act;
     }
 
@@ -420,4 +466,85 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     try t.expectEqual(@as(u64, n_rows), try hs.down(hs.ctx, 0, got));
     for (got) |v| try t.expect(std.math.isFinite(v));
     try expectGramClose(want, got, I);
+}
+
+test "hessians: an Inkling-2 down Hessian over softcapped activations matches a naive sum" {
+    const t = std.testing;
+    const io = t.io;
+    const E = 2;
+    const H = 128;
+    const I = 128;
+    const topk = 1;
+    const n_rows = 64;
+    // The fixture's `text_config` softcaps, as Inkling-2-Mini serves them (4.0 / 25.0).
+    const caps = Softcaps{ .beta = 4.0, .lin = 25.0 };
+    const beta: f64 = caps.beta;
+    const lin: f64 = caps.lin;
+    var prng = std.Random.DefaultPrng.init(93);
+    const r = prng.random();
+
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try driver.writeTinyInkling2Source(t.allocator, io, src_dir.dir);
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    const x = try t.allocator.alloc(f32, n_rows * H);
+    defer t.allocator.free(x);
+    for (x) |*v| v.* = r.floatNorm(f32);
+    var ids: [n_rows * topk]i32 = undefined;
+    for (0..n_rows) |row| ids[row * topk] = @intCast(row % E);
+    const xa = mlx.mlx_array_new_data(x.ptr, &[_]c_int{ n_rows, H }, 2, .float32);
+    defer _ = mlx.mlx_array_free(xa);
+
+    var rows = try RowsHessians.init(t.allocator, mlx.gpuStream(), &src, 0, false, .{ .experts = E, .hidden = H, .inter = I }, xa, &ids, topk);
+    defer rows.deinit();
+    rows.arch = .inkling2;
+    rows.softcaps = caps;
+    const hs = rows.hessianSource();
+
+    const wg = try t.allocator.alloc(f32, H * I);
+    defer t.allocator.free(wg);
+    const wu = try t.allocator.alloc(f32, H * I);
+    defer t.allocator.free(wu);
+    const got_gu = try t.allocator.alloc(f32, H * H);
+    defer t.allocator.free(got_gu);
+    const got_dn = try t.allocator.alloc(f32, I * I);
+    defer t.allocator.free(got_dn);
+    for (0..E) |e| {
+        var want_gu = try t.allocator.alloc(f64, H * H);
+        defer t.allocator.free(want_gu);
+        var want_dn = try t.allocator.alloc(f64, I * I);
+        defer t.allocator.free(want_dn);
+        @memset(want_gu, 0);
+        @memset(want_dn, 0);
+        try src.readExpertPublic(t.allocator, .inkling2, 0, false, .gate, e, H, I, wg);
+        try src.readExpertPublic(t.allocator, .inkling2, 0, false, .up, e, H, I, wu);
+        var count: u64 = 0;
+        for (0..n_rows) |row| {
+            if (ids[row * topk] != @as(i32, @intCast(e))) continue;
+            count += 1;
+            const xr = x[row * H ..][0..H];
+            for (0..H) |i| for (0..H) |j| {
+                want_gu[i * H + j] += @as(f64, xr[i]) * xr[j];
+            };
+            var act: [I]f64 = undefined;
+            for (0..I) |j| {
+                var g: f64 = 0;
+                var u: f64 = 0;
+                for (0..H) |h| {
+                    g += @as(f64, xr[h]) * wg[h * I + j];
+                    u += @as(f64, xr[h]) * wu[h * I + j];
+                }
+                act[j] = beta * std.math.tanh(g / beta) * (1.0 / (1.0 + @exp(-g))) * lin * std.math.tanh(u / lin);
+            }
+            for (0..I) |i| for (0..I) |j| {
+                want_dn[i * I + j] += act[i] * act[j];
+            };
+        }
+        try t.expectEqual(count, try hs.gate_up(hs.ctx, e, got_gu));
+        try t.expectEqual(count, try hs.down(hs.ctx, e, got_dn));
+        try expectGramClose(want_gu, got_gu, H);
+        try expectGramClose(want_dn, got_dn, I);
+    }
 }
