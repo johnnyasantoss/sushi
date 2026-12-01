@@ -58,10 +58,10 @@ const shared =
     \\                      drive a running server (--url; tests/bench.sh boots
     \\                      it and takes the box rules).
     \\                      `sushi bench --help` for options
-    \\  convert exl3        Convert a Qwen3.8-Flash-Next, MiMo-V2.6-Flash or
-    \\                      GLM-5.3-Flash source checkpoint into a Sushi pack
-    \\                      (routed experts as EXL3). `sushi convert --help`
-    \\                      for options
+    \\  convert exl3        Convert a Qwen3.8-Flash-Next, Inkling-2-Mini,
+    \\                      Hy4-Flash or DeepSeek-V4.1 source checkpoint
+    \\                      into a Sushi pack (routed experts as EXL3).
+    \\                      `sushi convert --help` for options
     \\  repack <pack>       Rewrite an STQ pack in place into the
     \\                      pair-major layout. A shard is replaced only after
     \\                      its rewrite reads back equal; a cut-off run

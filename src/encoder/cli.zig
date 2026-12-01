@@ -141,11 +141,12 @@ pub const USAGE =
     \\  sushi convert exl3 --model <dir> --out <dir> [options]
     \\  sushi convert vision-affine8 --model <pack> --out <dir>
     \\
-    \\  Converts a Qwen3.8-Flash-Next, MiMo-V2.6-Flash or GLM-5.3-Flash source
-    \\  checkpoint (BF16, FP8 block or MXFP4) — or an Inkling-2-Mini source,
-    \\  whose NVFP4/MXFP8 experts unpack to f32 first — into a Sushi pack: the
-    \\  routed experts as EXL3, every other tensor in the format that model's packs
-    \\  serve. Any other architecture or format is refused by name.
+    \\  Converts a Qwen3.8-Flash-Next source checkpoint (BF16, FP8 block or
+    \\  MXFP4) — or an Inkling-2-Mini source, whose NVFP4/MXFP8 experts unpack
+    \\  to f32 first; Hy4-Flash and DeepSeek-V4.1 checkpoints convert through
+    \\  their own writers — into a Sushi pack: the routed experts as EXL3,
+    \\  every other tensor in the format that model's packs serve. Any other
+    \\  architecture or format is refused by name.
     \\
     \\options:
     \\  --model <dir>         source checkpoint directory
@@ -623,7 +624,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     };
     defer model_dir.close(io);
     const arch = source.identifySourceDir(allocator, io, model_dir) catch |err| {
-        printOut("sushi convert: {s}: {s} is not a checkpoint this tool converts (Qwen3.8-Flash-Next, MiMo-V2.6-Flash, GLM-5.3-Flash, Inkling-2-Mini)\n", .{ @errorName(err), opts.model });
+        printOut("sushi convert: {s}: {s} is not a checkpoint this tool converts (Qwen3.8-Flash-Next, Inkling-2-Mini, Hy4-Flash, DeepSeek-V4.1)\n", .{ @errorName(err), opts.model });
         return err;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
