@@ -1,7 +1,9 @@
 # Encoder: `sushi convert exl3`
 
 Turns a source checkpoint of a model Sushi serves into a Sushi pack: the routed experts as EXL3, everything else in the
-format that model's packs serve. Anyone can reproduce a pack with a fixed rate and judge it with `sushi kld`. The format
+format that model's packs serve. Anyone can reproduce a pack with a fixed rate and judge it with `sushi kld` — except
+Inkling-2, whose original checkpoint has no teacher fixture yet, so its verdict is a smoke check for now
+([quality-kld](quality-kld.md#inkling-kld)). The format
 the engine reads is [pack-format](pack-format.md); the numerical core and the shard writer are
 [engine-exl3-encoder](engine-exl3-encoder.md).
 
@@ -16,7 +18,7 @@ sushi convert exl3 --model <source dir> --out <pack dir> [options]
 
 | flag | default | meaning |
 |---|---|---|
-| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); Qwen3.8-Flash-Next, MiMo-V2.6-Flash and GLM-5.3-Flash only, any other architecture or format is refused by name |
+| `--model <dir>` | required | source checkpoint (BF16, FP8 block, MXFP4, DeepSeek's I8 pairs or Inkling's NVFP4/MXFP8, see [Sources](#sources)); Qwen3.8-Flash-Next, Inkling-2-Mini, Hy4-Flash and DeepSeek-V4.1 (each documented below), any other architecture or format is refused by name |
 | `--out <dir>` | required | pack directory; refused when it already holds files, except with `--resume` |
 | `--experts-k <K>` | 2.5 | routed-expert rate in bits per weight, 1.5 to 8 in steps of 0.125; with `--rate-plan`, the rate of every layer the plan does not name (the MTP head) |
 | `--rate-plan <file>` | none | per-expert gate/up and down rates per layer; each planned layer is written as [rate groups](#rate-groups) |
@@ -59,11 +61,12 @@ written the way each served pack stores it.
 | tensors | format |
 |---|---|
 | routed experts, one shard per layer (`layer-{L}.safetensors`) | EXL3 at `--experts-k`, MCG or MUL1, `--window` |
-| MTP head experts (`mtp-0.safetensors`) | the same rate and codebook as the routed experts |
+| MTP head experts (`mtp-0.safetensors`) | the same rate and codebook as the routed experts; Inkling-2's head is not converted — `mtp.safetensors` is copied beside the pack as an unindexed sidecar |
 | Qwen trunk (`model-trunk-{N}.safetensors`) | MLX affine, 8 bits, group 64, under the served names (`language_model.model.*`, `language_model.mtp.*`, `language_model.lm_head`, `vision_tower.*`) |
-| Qwen n-gram table (`ngram_table.bin`) | the source's n-gram shards merged into one 4-bit group-32 table |
+| Inkling-2 trunk (`model-trunk-{N}.safetensors`) | under the checkpoint's own `model.llm.*` / `model.visual.*` names: the tensors the engine takes affine as 8-bit (group 64, or 128 on the shapes that take it), the rest kept as stored |
+| Qwen n-gram table (`ngram_table.bin`) | the source's n-gram shards merged into one 4-bit group-32 table; a source with none (Inkling-2) writes no table |
 | tokenizer, chat template, generation config, license, preprocessor configs | copied |
-| `model.safetensors.index.json`, `config.json` | written last; `config.json` is the source's plus `quantization`, `ngram_table` and `expert_quant` |
+| `model.safetensors.index.json`, `config.json` | written last; `config.json` is the source's plus `quantization`, `ngram_table` and `expert_quant`. Inkling-2's source `quantization_config` is dropped instead — its ModelOpt declaration would be refused at load, so the trunk scheme lives under `quantization` alone |
 
 Every Qwen trunk linear uses one group, `--trunk-group` (64 by default). The served packs mix group 64 and 128 across tensors with identical shapes; no shape rule decides it. Their picks come from a tuned, error-based allocation the public encoder does not have, so the encoder stays uniform.
 
@@ -248,7 +251,8 @@ sushi's own `src/` (`src/encoder/calib/code.txt`). The code slice is 128 KiB; wh
 holds, the rest comes from WikiText. WikiText-103 is not vendored (CC BY-SA 3.0): the first run downloads
 `wikitext-103-raw-v1.zip` from the pinned URL in `src/encoder/calib.zig` into `~/.sushi/cache`, checks its SHA-256 and
 reads only the first part of `wiki.train.raw` out of the archive. A wrong checksum deletes the download and stops. `--calib`
-tokenizes your own text file instead and takes its first `--calib-tokens` tokens.
+tokenizes your own text file instead and takes its first `--calib-tokens` tokens, rounded down to whole 2048-token windows
+(7000 asks, 6144 run).
 
 ## Calibration capture
 
@@ -262,9 +266,15 @@ The capture is the standard GPTQ loop, one layer at a time, and the whole model 
    hidden state from a fresh recurrent state, and the MoE tap in `imatrix.Collector` keeps layer L's MLP input rows and
    routing ids (`ForwardCtx.stream_in` starts a forward from a given stream, `ForwardCtx.skip_ple` leaves PLE out of every
    layer but its own).
-3. `src/encoder/hessians.zig` turns those rows into each expert's gate/up Hessian (`X^T X`) and down Hessian (over the SwiGLU
-   activation, using the source weights). An expert that saw fewer than `hessian_min_rows` (64) rows falls back to the
-   identity matrix, and the summary names how many experts did, per layer. The matrix is rotated into the Hadamard basis,
+3. `src/encoder/hessians.zig` turns those rows into each expert's gate/up Hessian (`X^T X`) and down Hessian over the source
+   model's own gate/up activation, using the source weights: plain SwiGLU for Qwen, and for Inkling-2 the softcaps its
+   `text_config` declares (`mlp_gate_softcap`/`mlp_up_softcap`) — `beta*tanh(g/beta)*sigmoid(g)` times `lin*tanh(u/lin)`,
+   exactly what its forward feeds the down projection; a source that declares no valid caps stops the run rather than
+   calibrating on the wrong activation. An expert that saw fewer than `hessian_min_rows` rows falls back to the identity
+   matrix — that expert is quantized with no activation calibration — and the summary names two counts per layer, gate/up and
+   down, each out of the layer's experts. The run stamps the threshold it used: 1 under the default `--trunk gptq` (the
+   re-rounded trunk's reference keeps a measured Hessian for every expert any row reaches), 64 otherwise. The matrix is
+   rotated into the Hadamard basis,
    damped by `0.025 * mean(diag)` and factored by a blocked Cholesky in Zig (Accelerate's `dpotrf_` corrupted heap and Metal driver memory at random during long conversions, so the encoder does not call it).
 4. Layer L's experts are quantized and written. A second one-layer model, with the real EXL3 shard and the affine trunk,
    forwards the stored hidden state to give layer L+1's input.
@@ -508,5 +518,10 @@ tensors and stamp, each code within its rounding of the source, the index's name
 
 BF16 is read directly, FP8 e4m3 with 128x128 block scales through the `fp8_block` decode, and MXFP4 (e2m1 values with one
 e8m0 scale per 32) through the MiMo source reader plus a dequant; DeepSeek-V4.1's routed experts (`I8` e2m1 pairs, low nibble
-first, `F8_E8M0` scales, `layers.L.ffn.experts.E.w1|w3|w2`) are the same decode behind `Arch.deepseek_v41`. A fixture pins each
-against the source's own dequant. The dequantized source is the target. A source the reader cannot identify is refused.
+first, `F8_E8M0` scales, `layers.L.ffn.experts.E.w1|w3|w2`) are the same decode behind `Arch.deepseek_v41`. Inkling-2's
+routed experts read by dtype: `U8` weights are NVFP4 (nibble-packed in-dim, E4M3 block scales per 16, an F32
+`amax`/`outer_scale_denominator` global per expert) and `F8_E4M3` weights are MXFP8 (UE8M0 scales per 32), the fused
+`w13_weight` holding gate on even rows and up on odd. A fixture pins each earlier decode against the source's own dequant,
+and the Inkling reader has its own source test. The dequantized source is the target: a checkpoint that is already quantized
+(Inkling's ModelOpt NVFP4/MXFP8, MiMo's MXFP4) bounds the pack at its stored precision — conversion cannot recover what the
+checkpoint no longer holds. A source the reader cannot identify is refused.

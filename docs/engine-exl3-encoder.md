@@ -86,14 +86,16 @@ byte-identical for the same arguments.
 
 `shard.writeLayer` writes one layer's nine tensors (`trellis`, `suh`, `svh` for gate, up and down) to
 `layer-{L}.safetensors`, or `mtp-{L}.safetensors` for the MTP head's bank. `prefix` is `language_model.model` or
-`language_model.mtp`. Lengths must match `E`, `in`, `out` and `n`. The file goes to a temp name and is published with `link`,
+`language_model.mtp`, and `model.llm` for an Inkling-2 layer shard. Lengths must match `E`, `in`, `out` and `n`. The file goes to a temp name and is published with `link`,
 so a second write is `ShardExists` and a crash leaves no truncated shard. The stamp is `format`, `k`, `codebook`, `window`
 plus the caller's provenance pairs.
 
 ## Sources and trunk
 
-`source.zig` identifies the architecture and reads BF16, FP8 e4m3 with 128x128 block scales and MXFP4 into f32, streaming one
-tensor or one expert at a time, each pinned against the source's own dequant by a fixture. `quantizeAffineBf16` is MLX's
+`source.zig` identifies the architecture and reads BF16, FP8 e4m3 with 128x128 block scales, MXFP4 and, per expert by dtype,
+Inkling-2's NVFP4 (U8 nibbles, E4M3 block scales per 16, an F32 `amax`/`outer_scale_denominator` global) and MXFP8 (E4M3
+weights, UE8M0 scales per 32) into f32, streaming one tensor or one expert at a time, each pinned against the source's own
+dequant by a fixture or the reader's own source test. `quantizeAffineBf16` is MLX's
 affine quantizer through `mlx_quantize`, pinned bit for bit. `pack.zig` writes the Qwen trunk, the n-gram table, the config
 and index.
 

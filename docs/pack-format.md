@@ -26,8 +26,8 @@ gather kernel indexes it directly. Per MoE layer `L` and projection `P` in
 | `<prefix>.layers.{L}.mlp.switch_mlp.{P}.svh` | `F16` | `[E, out]` |
 
 `<prefix>` is the arch's own nesting: `language_model.model` for `qwen4_exp`,
-`model` for `mimo_v2`. Every other module keeps the trunk's own names and
-layout; only the routed banks are EXL3.
+`model` for `mimo_v2`, `model.llm` for `inkling2`. Every other module keeps
+the trunk's own names and layout; only the routed banks are EXL3.
 
 `n` is the packed halfwords per 256-weight tile and it, not an integer K, is
 what every reader keys on: weight `t`'s codeword is the 16-bit window ending at
@@ -144,7 +144,9 @@ by the same decoder. It shares the trunk's geometry, which is why a converter's
 resume names its shards `mtp-…`: geometry alone cannot tell the two apart.
 
 Its rows ride the decode chain and refuse wider
-(`Exl3MtpRowsExceedDecode`).
+(`Exl3MtpRowsExceedDecode`). Inkling-2's MTP head is not a bank: the converter
+copies its `mtp.safetensors` beside the pack unindexed (the loader reads it
+standalone), so this contract does not cover it.
 
 ### suh / svh, and the g-scale
 
@@ -513,10 +515,11 @@ rather than against our own masking of a w16 bitstream.
 
 ## Quality bar
 
-A pack is judged by KLD against the bf16 teacher (`sushi kld capture` /
-`kld compare`, see [quality-kld](quality-kld.md)), never by bytes against an
-affine pack: the EXL3 kernel arms round once and are not byte-identical to any
-composite.
+A pack is judged by KLD against the original checkpoint through the served path
+(`sushi kld capture` / `kld compare`, see [quality-kld](quality-kld.md)) — a bf16
+teacher only when the checkpoint is bf16, never a quantized one — and never by
+bytes against an affine pack: the EXL3 kernel arms round once and are not
+byte-identical to any composite.
 
 ## Loader rules the engine applies to every pack
 
