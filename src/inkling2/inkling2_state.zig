@@ -178,10 +178,15 @@ pub const State = struct {
         return true;
     }
 
-    /// No drafter is wired yet (the MTP step adds the rollback path).
+    /// A rejected tail rewinds: the shell truncates its KV, and the verify forward's
+    /// per-visit window capture (`spec_conv_input` under `capture_ssm_seq`) is exactly
+    /// what `ssmRollbackFromCapture`'s conv arm restores `conv_state` from — the
+    /// conv-only case `ssmHasSpecCapture` names this arch for. Without a true here the
+    /// module spec wiring keeps `specInitWiring`'s `use_dflash` false and no DFlash2
+    /// round ever arms (`[spec-wiring] dflash=0`, decode stays `path=serial`).
     pub fn specRollsBack(self: *const State) bool {
         _ = self;
-        return false;
+        return true;
     }
 
     pub fn compile(t: *Trunk, set: arch_state.CompileSet) void {
@@ -224,4 +229,17 @@ test "a fresh context captures no stream until setLayerCapture names one" {
     const fake = mlx.mlx_array_new();
     ctx.setLayerCapture(fake, false);
     try std.testing.expect(ctx.stream_in.?.ctx == fake.ctx);
+}
+
+test "inkling2 state: its module spec wiring arms a loaded DFlash2 sidecar" {
+    const sched_policy = @import("../sched_policy.zig");
+    // The arch's wiring class is module (`sharesReadonly`), so `specRollsBack` is the
+    // switch `specInitWiring` reads; false here kept every DFlash2 request serial
+    // (`[spec-wiring] dflash=0`, `path=serial`, zero draft attempts).
+    var s: State = undefined;
+    try std.testing.expect(s.sharesReadonly());
+    try std.testing.expect(s.specRollsBack());
+    const wiring = sched_policy.specInitWiring(true, s.specRollsBack(), false, false, true, true);
+    try std.testing.expect(wiring.use_dflash);
+    try std.testing.expect(!wiring.use_mtp);
 }
