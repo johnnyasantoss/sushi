@@ -925,10 +925,20 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         // The capture contract (`hidden_states[visit+1]`, model_handle.zig:25-28): the
         // residual after this visit's FFN add — the boundary the kld/capture chain reads
         // for the next layer (qwen35_forward.zig:83). Matched on the VISIT index: the
-        // loop-expanded depth is what `target_layer_ids`-style ids address.
+        // loop-expanded depth is what `target_layer_ids`-style ids address. The row is
+        // shaped `[1, rows, hidden]` — the DFlash reader concatenates on axis 2 and
+        // slices dim 2; the hidden-capture writer accepts either shape, and a forward
+        // with no capture armed never reaches this branch.
         if (ctx.capture_layers) |cl| {
             for (cl.ids, 0..) |id, ki| {
-                if (@as(usize, id) == v) _ = mlx.mlx_array_set(&cl.out[ki], cur);
+                if (@as(usize, id) == v) {
+                    var cap = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(cap);
+                    const cap_shape = [_]c_int{ 1, rows, dim };
+                    try mlx.check(mlx.mlx_reshape(&cap, cur, &cap_shape, 3, s));
+                    _ = mlx.mlx_array_set(&cl.out[ki], cap);
+                    _ = mlx.mlx_array_free(cap);
+                }
             }
         }
 
@@ -977,6 +987,18 @@ pub fn forwardInkling2With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_ar
         final = try self.rmsNorm(flat, self.final_norm);
     }
     errdefer _ = mlx.mlx_array_free(final);
+    // The id==depth sentinel (48 on this pack): the reference stores the target's
+    // FINAL-NORM OUTPUT for it — the very vector the lm_head consumes
+    // (`Inkling2DSparkConfig`: "the last id … is its final-norm output"; `model.py`
+    // appends `out` after the layer loop) — which the in-visit capture cannot reach
+    // (visits run 0..depth-1). Only a capture armed with an id equal to the visit
+    // count reads it (DFlash's); a KLD capture's ids stop at depth-1, the MTP taps
+    // ride `capture_hidden`, and normal generation arms no capture at all.
+    if (ctx.capture_layers) |cl| {
+        for (cl.ids, 0..) |id, ki| {
+            if (@as(usize, id) == visits) _ = mlx.mlx_array_set(&cl.out[ki], final);
+        }
+    }
     if (mtp_taps != null) {
         // `[1, rows, 4*dim]` = the three stashed taps + the final-norm output, handed to
         // the armed capture targets — one feature row per token for the Markov drafter.

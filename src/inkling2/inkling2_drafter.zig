@@ -13,9 +13,13 @@ const inkling2_mtp = @import("inkling2_mtp.zig");
 const Trunk = trunk_mod.Trunk;
 const KVCache = trunk_mod.KVCache;
 
-/// The one head this arch drafts with: the pack's own MTP block drafter.
-pub const kinds = [_]spec_types.Kind{.mtp};
+/// The drafters this arch runs: its own MTP block drafter when the pack ships
+/// `mtp.safetensors`, and DFlash2 — the EXL3 pack ships no head weights, so its
+/// `dflash2/` sidecar is the drafter in practice.
+pub const kinds = [_]spec_types.Kind{ .mtp, .dflash2 };
 pub const head_kind: spec_types.Kind = .mtp;
+/// The generic DFlash2 round (the qwen4/mimo path): no native round of its own.
+pub const nextDflash = @import("../dflash_round.zig").nextDflash;
 
 /// The head and its history live on the Trunk's `arch_state` (module weights) plus the
 /// per-request `Cache`; the Trunk itself is what `headOf` hands out.
