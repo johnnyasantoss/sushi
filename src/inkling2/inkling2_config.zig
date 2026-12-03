@@ -339,9 +339,18 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             const q = q_val.object;
             const method = try str(q, "quant_method");
             if (!std.mem.eql(u8, method, "exl3")) return refuse("quant method {s}", .{method});
-            const bits = try num(q, "bits");
-            if (bits != @floor(bits) or bits <= 0 or bits > 8) return refuse("exl3 {d} bits", .{bits});
-            c.quant_bits = @intFromFloat(bits);
+            // `bits` (the 4bpw pack) or `bits_per_weight` (a mixed-rate conversion's fractional
+            // nominal, 2.4931 over its k2/k3 histogram): read either and round to the nearest
+            // whole bit. quant_bits here is a billing gate and a label, not a decode width — the
+            // EXL3 rate rides expert_quant_rate and each trellis' own shape.
+            const width = if (field(q, "bits") != null)
+                try num(q, "bits")
+            else if (field(q, "bits_per_weight") != null)
+                try num(q, "bits_per_weight")
+            else
+                return refuse("missing bits or bits_per_weight", .{});
+            if (width < 0.5 or width > 8) return refuse("exl3 {d} bits", .{width});
+            c.quant_bits = @intFromFloat(@round(width));
             const format = try str(q, "format");
             if (!std.mem.eql(u8, format, "inkling2-mini-exl3-v1")) return refuse("exl3 format {s}", .{format});
             c.quant_format = .inkling2_mini_exl3_v1;
@@ -505,6 +514,27 @@ test "a varloop model and a stray quant format are refused by name" {
     const format = std.mem.replaceOwned(u8, testing.allocator, fixtures.config, "inkling2-mini-exl3-v1", "some-other-v1") catch unreachable;
     defer testing.allocator.free(format);
     try testing.expectError(error.UnsupportedInkling2Config, parseJsonConfig(format));
+}
+
+test "a bits_per_weight-only stamp parses rounded, and a missing or out-of-range width is refused" {
+    // The mixed-rate conversion (grant-ai/Inkling-2-Mini-EXL3) stamps only
+    // `bits_per_weight: 2.4931`; the width folds to the nearest whole bit and the
+    // format stamp still opens the EXL3 bank stacking gate.
+    const bpw = std.mem.replaceOwned(u8, testing.allocator, fixtures.config, "\"bits\": 4.0", "\"bits_per_weight\": 2.4931") catch unreachable;
+    defer testing.allocator.free(bpw);
+    const c = try parseJsonConfig(bpw);
+    try testing.expectEqual(@as(u32, 2), c.quant_bits);
+    try testing.expectEqual(Config.QuantFormat.inkling2_mini_exl3_v1, c.quant_format);
+
+    // Neither width key present is still a malformed stamp.
+    const absent = std.mem.replaceOwned(u8, testing.allocator, fixtures.config, "\"bits\": 4.0", "\"nominal_bits\": 4.0") catch unreachable;
+    defer testing.allocator.free(absent);
+    try testing.expectError(error.UnsupportedInkling2Config, parseJsonConfig(absent));
+
+    // A width outside the served band refuses, fraction or not.
+    const wide = std.mem.replaceOwned(u8, testing.allocator, fixtures.config, "\"bits\": 4.0", "\"bits_per_weight\": 9.5") catch unreachable;
+    defer testing.allocator.free(wide);
+    try testing.expectError(error.UnsupportedInkling2Config, parseJsonConfig(wide));
 }
 
 fn parseJsonConfig(text: []const u8) !Config {
