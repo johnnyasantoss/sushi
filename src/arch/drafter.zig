@@ -445,6 +445,10 @@ test "the loaded arch decides whether a model takes a DFlash sidecar and how its
         t.arch = tag;
         try std.testing.expect(supportsDflash(&t));
     }
+    if (registry.ofModelType("inkling2_loop")) |tag| {
+        t.arch = tag;
+        try std.testing.expect(supportsDflash(&t));
+    }
     if (registry.ofModelType("deepseek_v41")) |tag| {
         t.arch = tag;
         try std.testing.expect(!supportsDflash(&t));

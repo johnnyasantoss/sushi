@@ -904,7 +904,13 @@ pub fn loadDflashQuant(
 
     var weights = try model_mod.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
+    return loadDflashFrom(allocator, cfg, &weights, bits, s);
+}
 
+/// The construction half of `loadDflashQuant` over an already-parsed config and loaded weight
+/// map: a load that rewrites its weights first (Inkling-2's NVFP4 sidecar) builds from here.
+/// Takes ownership of `cfg` on success; the caller frees it on error.
+pub fn loadDflashFrom(allocator: std.mem.Allocator, cfg: DflashConfig, weights: *const Weights, bits: u32, s: mlx.mlx_stream) !DflashModel {
     const hidden = cfg.hidden_size;
     const q_out = cfg.num_attention_heads * cfg.head_dim;
     const fc_in: u32 = @intCast(cfg.target_layer_ids.len * hidden);
@@ -913,11 +919,11 @@ pub fn loadDflashQuant(
     // `encoder.fc` + `encoder.output_norm_enc`, z-lab DFlash2 ships root
     // `fc` + `hidden_norm`. Same tensors, keyed on which one the file has.
     const zlab_names = weights.get("fc.weight") != null;
-    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, bits, s);
+    var fc = try loadLinear(weights, if (zlab_names) "fc" else "encoder.fc", fc_in, bits, s);
     errdefer fc.deinit();
-    const enc_norm = try ownWeight(&weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight");
+    const enc_norm = try ownWeight(weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight");
     errdefer _ = mlx.mlx_array_free(enc_norm);
-    const final_norm = try ownWeight(&weights, "norm.weight");
+    const final_norm = try ownWeight(weights, "norm.weight");
     errdefer _ = mlx.mlx_array_free(final_norm);
 
     const layers = try allocator.alloc(DflashLayer, cfg.num_hidden_layers);
@@ -933,33 +939,33 @@ pub fn loadDflashQuant(
     while (li < cfg.num_hidden_layers) : (li += 1) {
         layers[li] = .{
             .layer_type = cfg.layer_types[li],
-            .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
-            .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
-            .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
-            .q_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li})),
-            .k = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, s),
-            .k_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li})),
-            .v = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, s),
-            .o = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, s),
-            .gate = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, s),
-            .up = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, s),
-            .down = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, s),
+            .input_norm = try ownWeight(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
+            .post_attn_norm = try ownWeight(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
+            .q = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
+            .q_norm = try ownWeight(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li})),
+            .k = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, s),
+            .k_norm = try ownWeight(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li})),
+            .v = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, s),
+            .o = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, s),
+            .gate = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, s),
+            .up = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, s),
+            .down = try loadLinear(weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, s),
         };
         layers_inited += 1;
         if (cfg.conv_kernel_size > 0) {
-            layers[li].attention_conv = try loadDynConv(&weights, li, "attention_conv", hidden, bits, s);
-            layers[li].mlp_conv = try loadDynConv(&weights, li, "mlp_conv", hidden, bits, s);
+            layers[li].attention_conv = try loadDynConv(weights, li, "attention_conv", hidden, bits, s);
+            layers[li].mlp_conv = try loadDynConv(weights, li, "mlp_conv", hidden, bits, s);
         }
     }
 
     var selector: ?Selector = null;
     errdefer if (selector) |*sel| sel.deinit();
     if (cfg.selector_rank > 0) {
-        const pred = try ownWeightEither(&weights, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight");
+        const pred = try ownWeightEither(weights, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight");
         errdefer _ = mlx.mlx_array_free(pred);
-        const succ = try ownWeightEither(&weights, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight");
+        const succ = try ownWeightEither(weights, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight");
         errdefer _ = mlx.mlx_array_free(succ);
-        const hp = try loadLinear(&weights, "candidate_selector.hidden_projection", hidden, bits, s);
+        const hp = try loadLinear(weights, "candidate_selector.hidden_projection", hidden, bits, s);
         selector = .{ .pred_codebook = pred, .succ_codebook = succ, .hidden_projection = hp };
     }
 

@@ -8,6 +8,7 @@ pub const tests = .{
     @import("inkling2_state.zig"),
     @import("inkling2_forward.zig"),
     @import("inkling2_load.zig"),
+    @import("inkling2_dflash.zig"),
     @import("inkling2_kld.zig"),
     @import("arch.zig"),
 };

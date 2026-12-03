@@ -22,6 +22,8 @@ pub const State = inkling2_state.State;
 pub const Ctx = inkling2_state.Ctx;
 
 pub const packs = struct { // slot:packs
+    /// The pack's `dflash2/` sidecar binds as a DFlash2 drafter (`dflash_targets` names it).
+    pub const dflash_target = true;
     pub const product = "Inkling-2-Mini";
     pub const aliases = [_]@import("../arch/packs.zig").Alias{};
 };

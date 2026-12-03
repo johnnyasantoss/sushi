@@ -233,6 +233,7 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
         log.warn("[model-settings] kv_quant {s} ignored: {s}\n", .{ k.wireName(), why });
     };
     config.mtp_override = o.mtp;
+    config.drafter_override = o.drafter;
     config.ssd_budget_gb_override = o.ssd_budget_gb orelse 0;
     config.ssd_prefetch_override = o.ssd_prefetch;
     config.cooler_override = arch_flags.coolerSettingOf(config, o);
@@ -1420,7 +1421,10 @@ pub const LoadDrafterDir = struct {
     pub fn resolve(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, no_drafter: bool, drafter_dir: []const u8, model_dir: []const u8) LoadDrafterDir {
         if (no_drafter) return .{ .dir = "" };
         if (drafter_dir.len > 0) return .{ .dir = drafter_dir };
-        if (arch_config.fact(config, "dflash_by_flag")) return .{ .dir = "" };
+        // The per-model `drafter` setting: false is a per-model `--no-drafter`; true opts a
+        // `dflash_by_flag` arch into the in-dir probe it otherwise skips (flag > file > default).
+        if (config.drafter_override == false) return .{ .dir = "" };
+        if (arch_config.fact(config, "dflash_by_flag") and config.drafter_override != true) return .{ .dir = "" };
         const in_dir = dflash_mod.resolveInDirDrafter(io, allocator, model_dir) orelse return .{ .dir = "" };
         return .{ .dir = in_dir, .owned = in_dir };
     }
