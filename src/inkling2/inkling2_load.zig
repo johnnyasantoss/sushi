@@ -13,6 +13,56 @@ const weights_where = @import("../weights_where.zig");
 const inkling2_mtp = @import("inkling2_mtp.zig");
 const expert_exl3 = @import("sushi_exl3").format;
 const ModelConfig = model.ModelConfig;
+const fp8_block = @import("../fp8_block.zig");
+
+/// Dequantize the pack's block-FP8 trunk before any bind reads it: e4m3 codes plus the
+/// `[out/128, in/128]` f32 scale grid, or the embedding's one-scale-per-row `[1,128]` grid.
+/// The bound map then holds the bf16 matrix a BF16 pack would carry, so every `boundT` /
+/// `boundF32` read sees real weights rather than raw 0..255 codes.
+pub fn materializeFp8(allocator: std.mem.Allocator, map: *model.Weights, s: mlx.mlx_stream) !void {
+    var bases: std.ArrayList([]const u8) = .empty;
+    defer bases.deinit(allocator);
+    {
+        var it = map.map.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            if (std.mem.endsWith(u8, key, ".weight_scale_inv"))
+                try bases.append(allocator, key[0 .. key.len - ".weight_scale_inv".len]);
+        }
+    }
+    for (bases.items) |base| {
+        var wb: [320]u8 = undefined;
+        var sb: [320]u8 = undefined;
+        const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{base});
+        const sname = try std.fmt.bufPrint(&sb, "{s}.weight_scale_inv", .{base});
+        const q = map.map.get(wname) orelse continue;
+        const scales = map.map.get(sname) orelse continue;
+        if (mlx.mlx_array_dtype(q) != .uint8 or mlx.mlx_array_dtype(scales) != .float32) continue;
+        const wsh = mlx.getShape(q);
+        const ssh = mlx.getShape(scales);
+        if (wsh.len != 2 or ssh.len != 2 or wsh[1] <= 0 or @rem(wsh[1], fp8_block.BLOCK) != 0 or ssh[0] <= 0) continue;
+        const rows: u32 = @intCast(wsh[0]);
+        const split: fp8_block.RowSplit = if (ssh[0] == rows)
+            .{ .tp = rows, .parts = .{ 1, 0, 0 } } // [1,128] blocks: one scale row per weight row
+        else if (ssh[0] == @divTrunc(rows + fp8_block.BLOCK - 1, fp8_block.BLOCK))
+            fp8_block.RowSplit.dense(rows) // [128,128] blocks
+        else
+            continue;
+        var out: [1]mlx.mlx_array = .{.{}};
+        try fp8_block.dequantize(s, q, scales, split, &out);
+        errdefer _ = mlx.mlx_array_free(out[0]);
+        for ([_][]const u8{ sname, wname }) |n| {
+            if (map.map.fetchRemove(n)) |kv| {
+                _ = mlx.mlx_array_free(kv.value);
+                allocator.free(kv.key);
+            }
+        }
+        const owned = try allocator.dupe(u8, wname);
+        errdefer allocator.free(owned);
+        try map.map.put(owned, out[0]);
+        out[0] = .{ .ctx = null };
+    }
+}
 
 pub const Parts = struct { vision: bool, streamed: bool = false };
 
@@ -480,4 +530,83 @@ test "the keep filter reads the dense trunk and leaves the banks, the tower unle
     try std.testing.expect(!keeps("model.visual.backbone.blocks.0.weight", off));
     try std.testing.expect(keeps("model.visual.backbone.blocks.0.weight", on));
     try std.testing.expect(!keeps("mtp.layers.0.weight", on));
+}
+test "the FP8 trunk dequantizes before any bind reads it" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    // 256x256 codes with 128x128 tiles: 0x38 is +1, 0xb8 is -1 in E4M3FN.
+    const rows: c_int = 256;
+    const k: c_int = 256;
+    var codes: [rows * k]u8 = undefined;
+    var scales: [2 * 2]f32 = .{ 0.25, 0.5, 1.0, 2.0 };
+    for (&codes, 0..) |*code, i| code.* = if (i % 3 == 0) 0xb8 else 0x38;
+    var w = model.Weights.init(a);
+    defer w.deinit();
+    try w.map.put(try a.dupe(u8, "model.llm.layers.0.attn.wq_du.weight"), mlx.mlx_array_new_data(&codes, &.{ rows, k }, 2, .uint8));
+    try w.map.put(try a.dupe(u8, "model.llm.layers.0.attn.wq_du.weight_scale_inv"), mlx.mlx_array_new_data(&scales, &.{ 2, 2 }, 2, .float32));
+
+    try materializeFp8(a, &w, s);
+    const dense = w.get("model.llm.layers.0.attn.wq_du.weight").?;
+
+    try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(dense));
+    try t.expect(w.get("model.llm.layers.0.attn.wq_du.weight_scale_inv") == null);
+    try t.expectEqualSlices(c_int, &.{ rows, k }, mlx.getShape(dense));
+    try mlx.check(mlx.mlx_array_eval(dense));
+    const count: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(k));
+    const out = mlx.mlx_array_data_bfloat16(dense).?[0..count];
+    for (out, 0..) |word, i| {
+        const kz: usize = @intCast(k);
+        const scale_i = (i / (kz * 128)) * 2 + (i / 128) % 2;
+        const want: f32 = (if (i % 3 == 0) @as(f32, -1) else 1) * scales[scale_i];
+        try t.expectEqual(@as(u16, @truncate(@as(u32, @bitCast(want)) >> 16)), word);
+    }
+}
+test "the FP8 embed's per-row scale grid dequantizes too" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    // [1,128] blocks: one f32 scale per weight row and 128-column tile.
+    const rows: c_int = 4;
+    const k: c_int = 128;
+    var codes: [rows * k]u8 = @splat(0x38); // +1 in E4M3FN
+    const scales = [_]f32{ 0.5, 1.0, 1.5, 2.0 };
+    var w = model.Weights.init(a);
+    defer w.deinit();
+    try w.map.put(try a.dupe(u8, "model.llm.embed.weight"), mlx.mlx_array_new_data(&codes, &.{ rows, k }, 2, .uint8));
+    try w.map.put(try a.dupe(u8, "model.llm.embed.weight_scale_inv"), mlx.mlx_array_new_data(&scales, &.{ rows, 1 }, 2, .float32));
+
+    try materializeFp8(a, &w, s);
+    const dense = w.get("model.llm.embed.weight").?;
+    try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(dense));
+    try mlx.check(mlx.mlx_array_eval(dense));
+    const out = mlx.mlx_array_data_bfloat16(dense).?[0 .. @as(usize, @intCast(rows)) * @as(usize, @intCast(k))];
+    for (0..@as(usize, @intCast(rows))) |row| {
+        const want: u16 = @truncate(@as(u32, @bitCast(scales[row])) >> 16);
+        for (0..@as(usize, @intCast(k))) |col| try t.expectEqual(want, out[row * @as(usize, @intCast(k)) + col]);
+    }
+}
+
+// ── DFlash2: the pack's `dflash2/` sidecar (src/inkling2/inkling2_dflash.zig) ──
+
+const dflash_mod = @import("../dflash.zig");
+const tokenizer_mod = @import("../tokenizer.zig");
+const inkling2_dflash = @import("inkling2_dflash.zig");
+
+pub fn loadDflash(io: std.Io, allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, dir: []const u8) !dflash_mod.DflashModel {
+    return inkling2_dflash.loadAssistant(io, allocator, xfm, dir);
+}
+
+pub fn bindDflash(allocator: std.mem.Allocator, xfm: *trunk_mod.Trunk, d: *dflash_mod.DflashModel, kv: trunk_mod.KVQuantConfig, tok: *tokenizer_mod.Tokenizer) !bool {
+    return inkling2_dflash.bindAssistant(allocator, xfm, d, kv, tok);
+}
+
+pub fn drafterChosen(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, drafter_dir: []const u8, no_drafter: bool, mtp_on: bool) !void {
+    return inkling2_dflash.drafterChosen(io, allocator, config, drafter_dir, no_drafter, mtp_on);
+}
+
+pub fn logDflashReady(block_size: u32) void {
+    inkling2_dflash.logDflashReady(block_size);
 }
