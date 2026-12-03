@@ -200,6 +200,18 @@ pub fn coolerOffIgnoredLines(config: *const model.ModelConfig) [cooler_archs]?[]
     return out;
 }
 
+/// Does the arch run DFlash2 rounds at all — its drafter module lists `.dflash2` in `kinds`
+/// (`arch/drafter.supportsDflash` from a loaded trunk, answered here from the config alone)?
+fn servesDflash(config: *const model.ModelConfig) bool {
+    const tag = arch_config.tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| blk: {
+            inline for (registry.Mod(t).drafter.kinds) |k| if (k == .dflash2) break :blk true;
+            break :blk false;
+        },
+    };
+}
+
 /// The model setting that turns the model's arch off Sushi Cooler; null for an arch with no opt-out.
 fn coolerSettingName(config: *const model.ModelConfig) ?[]const u8 {
     const tag = arch_config.tagOf(config) orelse return null;
@@ -244,6 +256,7 @@ pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
         .streams_experts = config.supportsExpertStreaming(),
         .has_vision = config.has_vision,
         .serves_mtp = !unserved,
+        .serves_dflash = servesDflash(config),
         .streaming_required = config.expertStreamingRequired(),
         .head_streams = admission.streamedMtpHead(config, config.expert_layout),
         .stq_experts = admission.expertStream(config).stq_experts,
@@ -459,6 +472,21 @@ test "settingsFit: a latent-cache arch stores only the latent widths and serves 
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch_override = 30 };
     try testing.expect(!model_settings.applies("ssd_prefetch", settingsFit(&dsv41)));
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
+}
+
+test "settingsFit: serves_dflash is the arch's own DFlash2 kind, for every built arch" {
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        const model_type = registry.Mod(t).model_types[0];
+        if (!built(model_type)) continue;
+        const want = comptime blk: {
+            for (registry.Mod(t).drafter.kinds) |k| if (k == .dflash2) break :blk true;
+            break :blk false;
+        };
+        const c = model.ModelConfig{ .model_type = model_type };
+        try testing.expectEqual(want, settingsFit(&c).serves_dflash);
+        // The key's reach is that answer alone: an arch without the round hides it, one with it offers it.
+        try testing.expectEqual(want, model_settings.applies("drafter", settingsFit(&c)));
+    }
 }
 
 test "--ssd-prefetch is refused where there is no expert prefetcher, before the weights load, and its model setting is ignored there" {

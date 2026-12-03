@@ -751,6 +751,8 @@ fn runCli(init: std.process.Init) !void {
         .skip_mem_preflight = skip_mem_preflight,
         .no_continue_after_thought = no_continue_after_thought,
         .port = port_flag,
+        // `--no-drafter` beats `--drafter <dir>` the way LoadDrafterDir.resolve does.
+        .drafter = if (no_drafter) false else if (drafter_dir != null) true else null,
     });
     if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
         log.err("--drafter-min-depth {d} is above --drafter-max-depth {d}\n", .{ lo, hi });
@@ -1535,11 +1537,12 @@ pub fn removedFlagRefusal(arg: []const u8) ?[]const u8 {
     return "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (" ++ settings_resolve.static_chunk_rungs_text ++ ")";
 }
 /// Records which launch flags were given, so the settings API shows their keys locked: a flag outranks the file.
-fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bool, vision: ?bool, models_dir: ?[]const u8, no_update_check: bool, skip_mem_preflight: bool = false, no_continue_after_thought: bool = false, port: ?u16 = null }) void {
+fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bool, vision: ?bool, models_dir: ?[]const u8, no_update_check: bool, skip_mem_preflight: bool = false, no_continue_after_thought: bool = false, port: ?u16 = null, drafter: ?bool = null }) void {
     const locks = &model_settings_mod.launch_locks;
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
     if (given.kv_quant) |q| locks.modelMut("kv_quant").pin("{s}", .{q});
     if (given.mtp) |m| locks.modelMut("mtp").pin("{s}", .{if (m) "on" else "off"});
+    if (given.drafter) |d| locks.modelMut("drafter").pin("{s}", .{if (d) "on" else "off"});
     if (ssd_budget_bytes != 0) locks.modelMut("ssd_budget_gb").pin("{d}", .{ssd_budget_bytes >> 30});
     if (model_mod.ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
     inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
@@ -1669,6 +1672,18 @@ test "launch flags: --port pins server.port as typed, and no flag leaves it free
     try std.testing.expect(!model_settings_mod.launch_locks.port.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .port = 8080 });
     try std.testing.expectEqualStrings("8080", model_settings_mod.launch_locks.port.text());
+}
+
+test "launch flags: --drafter and --no-drafter pin the model's drafter key, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.model("drafter").?.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .drafter = true });
+    try std.testing.expectEqualStrings("on", model_settings_mod.launch_locks.model("drafter").?.text());
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .drafter = false });
+    try std.testing.expectEqualStrings("off", model_settings_mod.launch_locks.model("drafter").?.text());
 }
 
 test "launch flags: --no-update-check pins both automatic update checks, and no flag pins neither" {

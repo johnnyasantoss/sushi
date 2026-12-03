@@ -381,6 +381,9 @@ pub const ModelConfig = struct {
     ctx_override: u32 = 0,
     kv_quant_override: ?kv_quant_mod.KVQuantConfig = null,
     mtp_override: ?bool = null,
+    /// model-settings.json `drafter`: true loads this pack's DFlash2 sidecar, false never does (a per-model
+    /// `--no-drafter`), null = the engine default (the in-dir probe, skipped by `dflash_by_flag` archs).
+    drafter_override: ?bool = null,
     /// Per-model `ssd_budget_gb` (GiB, the `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
     ssd_budget_gb_override: u32 = 0,
     preserve_thinking_override: ?bool = null,

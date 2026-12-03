@@ -3863,6 +3863,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Fewer bits fit a longer conversation in the same memory, at a small quality cost. 8-bit suits almost everyone.", ""],
     mtp: ["Speculative decoding", "The model drafts a few tokens ahead and verifies them in one step, for faster generation. Default: on where the model can.", "--mtp",
       "Usually makes generation faster at no cost to quality. Turn it off only to save a little memory or to compare speeds. It uses the model's own draft head (MTP).", ""],
+    drafter: ["DFlash2 drafter", "The model drafts a few tokens ahead with the DFlash2 assistant shipped beside the model files (dflash2/) and verifies them in one step, for faster generation. Default: on where the pack ships one.", "--drafter",
+      "Usually makes generation faster at no cost to quality. Turn it off to save a little memory or if answers come out wrong; it takes effect the next time the model loads.", ""],
     ssd_budget_gb: ["Memory for SSD streaming (GiB)", "Memory for the parts of the model read from the SSD as it runs. More memory, fewer slow SSD reads.", "--ssd-budget-gb",
       "Setting it makes the model run partly from the SSD, so it fits in less memory but generates more slowly. Leave it empty if the model fits in memory.", "expert streaming budget"],
     ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed. 0 turns it off.", "--ssd-prefetch",
@@ -3890,7 +3892,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     max_kv_tokens: ["Token budget for memory of past chats", "The most prompt and reply tokens this model may hold across its running requests and the conversations it keeps for reuse. Empty means no limit.", "",
       "Set it only to bound how much a long-lived server keeps for reuse. A request that would pass it waits; one larger than the whole budget is refused. It takes effect the next time the model loads.", "max KV tokens"],
   };
-  const COMMON = ["ctx_size", "kv_quant", "mtp", "vision", "ssd_budget_gb", "max_tokens", "yarn_factor"];
+  const COMMON = ["ctx_size", "kv_quant", "mtp", "drafter", "vision", "ssd_budget_gb", "max_tokens", "yarn_factor"];
   const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
@@ -3915,7 +3917,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
-  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
+  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "drafter" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
     if (spec.type !== "choice") return String(flag);
