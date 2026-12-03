@@ -1575,9 +1575,16 @@ fn populateInklingExl3Store(
                         store.dtypes[ci] = dtype;
                         store.slot_bytes[ci] = slot_bytes;
                         store.packed_n[ci] = packed_n;
-                    } else if (store.rows[ci] != rows or store.cols[ci] != cols or store.dtypes[ci] != dtype or
-                        store.slot_bytes[ci] != slot_bytes or store.packed_n[ci] != packed_n)
-                    {
+                    } else if (store.rows[ci] != rows or store.dtypes[ci] != dtype) {
+                        return error.MixedExpertBankGeometry;
+                    } else if (part == .weight) {
+                        // A mixed-rate pack (K2/K3 by layer, or down at a different rate than
+                        // gate/up) keeps one trellis grammar per layer. Widen the canonical
+                        // metadata; slabSpecAt recovers the layer's own n from its span length.
+                        store.cols[ci] = @max(store.cols[ci], @as(u32, @intCast(cols)));
+                        store.slot_bytes[ci] = @max(store.slot_bytes[ci], slot_bytes);
+                        store.packed_n[ci] = @max(store.packed_n[ci], packed_n);
+                    } else if (store.cols[ci] != cols or store.slot_bytes[ci] != slot_bytes or store.packed_n[ci] != packed_n) {
                         return error.MixedExpertBankGeometry;
                     }
                     store.spans[store.sourceIndex(layer, expert, component)] = .{
@@ -1882,6 +1889,7 @@ fn writeTinyInklingExl3Checkpoint(
     experts: u16,
     hidden: u32,
     inter: u32,
+    rates: []const u32,
 ) ![]u8 {
     if (experts == 0 or hidden == 0 or inter == 0 or hidden % 16 != 0 or inter % 16 != 0)
         return error.InvalidExpertGeometry;
@@ -1899,23 +1907,24 @@ fn writeTinyInklingExl3Checkpoint(
     var payload_len: u64 = 0;
     var entry_count: usize = 0;
     var key_buf: [192]u8 = undefined;
-    for (0..experts) |expert_usize| for ([_]Projection{ .gate, .up, .down }) |projection| for ([_]Part{ .weight, .scales, .biases }) |part| {
+    for (rates, 0..) |rate, layer_usize| for (0..experts) |expert_usize| for ([_]Projection{ .gate, .up, .down }) |projection| for ([_]Part{ .weight, .scales, .biases }) |part| {
+        const layer: u16 = @intCast(layer_usize);
         const expert: u16 = @intCast(expert_usize);
         const in_dim: u64 = if (projection == .down) inter else hidden;
         const out_dim: u64 = if (projection == .down) hidden else inter;
         const dtype: []const u8 = if (part == .weight) "I16" else "F16";
         const shape = switch (part) {
-            .weight => try std.fmt.allocPrint(allocator, "[{d},{d},64]", .{ in_dim / 16, out_dim / 16 }),
+            .weight => try std.fmt.allocPrint(allocator, "[{d},{d},{d}]", .{ in_dim / 16, out_dim / 16, rate }),
             .scales => try std.fmt.allocPrint(allocator, "[{d}]", .{in_dim}),
             .biases => try std.fmt.allocPrint(allocator, "[{d}]", .{out_dim}),
         };
         defer allocator.free(shape);
         const len: u64 = switch (part) {
-            .weight => (in_dim / 16) * (out_dim / 16) * 64 * 2,
+            .weight => (in_dim / 16) * (out_dim / 16) * rate * 2,
             .scales => in_dim * 2,
             .biases => out_dim * 2,
         };
-        const key = try inklingExl3TensorKey(&key_buf, 0, expert, projection, part);
+        const key = try inklingExl3TensorKey(&key_buf, layer, expert, projection, part);
         const sep: []const u8 = if (entry_count == 0) "" else ",";
         const entry = try std.fmt.allocPrint(
             allocator,
@@ -2103,7 +2112,6 @@ test "quantized expert geometry solves bits and group size from packed shapes" {
 }
 
 test "routed expert layout is read off the weight map" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const fused =
@@ -2147,7 +2155,6 @@ test "an EXL3 index is the EXL3 layout when the codebook table is named in confi
 }
 
 test "layout resolution is qwen4_exp only: the same index declares nothing for another arch" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const fused =
@@ -2201,7 +2208,7 @@ test "inkling2 individual EXL3 spans preserve rank one scales" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const raw_file = try writeTinyInklingExl3Checkpoint(t.allocator, tmp.dir, 2, 16, 16);
+    const raw_file = try writeTinyInklingExl3Checkpoint(t.allocator, tmp.dir, 2, 16, 16, &.{64});
     defer t.allocator.free(raw_file);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);
@@ -2218,6 +2225,29 @@ test "inkling2 individual EXL3 spans preserve rank one scales" {
     try t.expectEqual(io_mod.Dtype.f16, store.dtypeOf(.gate_s));
     try t.expect(store.span(0, 1, .down_b).offset > store.span(0, 0, .down_b).offset);
 }
+test "inkling2 mixed-rate layers open as one streamed bank" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // The grant-ai pack alternates K2 (n=32) and K3 (n=48) layers, with one layer
+    // whose down projection differs from its gate/up. The first layer must not
+    // pin the canonical geometry for the rest.
+    const rates = [_]u32{ 32, 48 };
+    const raw_file = try writeTinyInklingExl3Checkpoint(t.allocator, tmp.dir, 2, 16, 16, &rates);
+    defer t.allocator.free(raw_file);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(t.io, &path_buf);
+    const geometry = Geometry{ .layers = 2, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_n = 64 };
+    var store = try QuantStore.openForLayout(t.allocator, path_buf[0..path_len], geometry, .exl3_k4);
+    defer store.deinit();
+
+    // Canonical metadata widens to the fastest layer; each layer keeps its own
+    // span byte length, from which expert_stream.slabSpecAt derives the rate.
+    try t.expectEqual(@as(u32, 48), store.packed_n[@backingInt(Component.gate_w)]);
+    try t.expectEqual(@as(u64, 96), store.slotBytes(.gate_w));
+    try t.expectEqual(@as(u64, 64), store.span(0, 0, .gate_w).len);
+    try t.expectEqual(@as(u64, 96), store.span(1, 0, .gate_w).len);
+}
 
 test "mxfp4 geometry proves native U32/U8 biasless 4-bit group-32 storage" {
     const t = std.testing;
@@ -2233,7 +2263,6 @@ test "mxfp4 geometry proves native U32/U8 biasless 4-bit group-32 storage" {
 }
 
 test "mxfp4 layout requires the complete converter bank and never claims the raw HF source" {
-
     try test_note.needArchs(&.{"mimo2"});
     const t = std.testing;
     const mxfp4_index =
@@ -2269,7 +2298,6 @@ test "mxfp4 layout requires the complete converter bank and never claims the raw
 }
 
 test "mxfp4 individual source detection requires every expert pair and rejects mixed families" {
-
     try test_note.needArchs(&.{"mimo2"});
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -2444,7 +2472,6 @@ fn stackedExl3IndexJson(allocator: std.mem.Allocator, layers: u16, first_moe: u1
 }
 
 test "mimo_v2 EXL3 stacked experts resolve as a layout and keep the dense prefix" {
-
     try test_note.needArchs(&.{"mimo2"});
     const t = std.testing;
     const index = try stackedExl3IndexJson(t.allocator, 3, 1);
@@ -2476,7 +2503,6 @@ test "mimo_v2 EXL3 beside an MXFP4 bank is a mixed pack and resolves to nothing"
 }
 
 test "mimo_v2 is the only additional expert streaming architecture" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const t = std.testing;
     try t.expect(isExpertStreamingArch("qwen4_exp"));
@@ -2486,7 +2512,6 @@ test "mimo_v2 is the only additional expert streaming architecture" {
 }
 
 test "GLM BF16 individual index recognizes separate gate up down experts" {
-
     try test_note.needArchs(&.{"glm5"});
     const t = std.testing;
     const raw =
@@ -2520,7 +2545,6 @@ test "DeepSeek expert keys round trip and the layout claims only the trunk's exp
 }
 
 test "GLM EXL3 index uses native source nesting and refuses mixed expert formats" {
-
     try test_note.needArchs(&.{"glm5"});
     const raw =
         \\{"weight_map":{
@@ -2573,7 +2597,6 @@ test "a cached shard header types f16 and u16 tensors as the uncached read does"
 }
 
 test "streamingLayoutOfDir names the layout of a supported arch and refuses any other" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     var tmp = t.tmpDir(.{});

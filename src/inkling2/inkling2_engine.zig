@@ -14,6 +14,7 @@ const arch_moe = @import("../arch/moe.zig");
 const inkling2_state = @import("inkling2_state.zig");
 const inkling2_attention = @import("inkling2_attention.zig");
 const inkling2_mtp = @import("inkling2_mtp.zig");
+const inkling2_load = @import("inkling2_load.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const Trunk = trunk.Trunk;
 const Weights = trunk.Weights;
@@ -360,6 +361,7 @@ pub fn initInkling2(allocator: std.mem.Allocator, config: model.ModelConfig, wei
         shell.imatrix = try imatrix_capture.Collector.forModel(allocator, s, config.model_type, config.num_hidden_layers, @intCast(config.num_experts));
     }
     try materializeAffine(allocator, config, weights, s);
+    try inkling2_load.materializeFp8(allocator, weights, s);
     const emb = try bound(weights, "model.llm.embed.weight");
     const embed_norm = try bound(weights, "model.llm.embed_norm.weight");
     const norm = try bound(weights, "model.llm.norm.weight");
