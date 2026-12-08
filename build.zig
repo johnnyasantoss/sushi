@@ -815,6 +815,15 @@ const test_domains = [_]TestDomain{
         .weight = 10,
     },
     .{
+        .name = "inkling2",
+        .root = "src/tests_inkling2.zig",
+        .scoped_arch = "inkling2",
+        .folders = &.{"inkling2"},
+        .compile_gib = 8,
+        .run_gib = 3,
+        .weight = 14,
+    },
+    .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
         .folders = &.{ "tensor", "tensor/plan" },
