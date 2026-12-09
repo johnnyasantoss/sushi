@@ -39,9 +39,12 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     config.cooler.flag = if (arch_config.tagOf(&config)) |t| (if (model.cooler_off.contains(t)) false else null) else null;
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {
-        const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
+        // The probe walks the PACK's stored layers: an Inkling loop pack stores its 24 real
+        // layers while `num_hidden_layers` is the 48 loop-expanded visits, so the expanded
+        // count misses every bank past the core and the layout (and with it the pack's
+        // expert_quant stamp: codebook, table, window, rate) never reaches the config.
         const geo = try config.checkedExpertGeometry();
-        if (expert_quant.layoutOfDirRange(allocator, io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
+        if (expert_quant.layoutOfDirRange(allocator, io, config.model_type, model_dir, geo.layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
             config.expert_layout = layout;
             if (layout == .mxfp4_individual) {
                 config.quant_mode = .mxfp4;
