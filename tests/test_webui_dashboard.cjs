@@ -52,17 +52,35 @@ function installStubs(config) {
   if (config.sim) {
     // A server the test steers: finished requests, a restart, a skewed clock. Times are the server's own (browser time + skew).
     const skew = config.skew ?? 0, srv = () => Date.now() + skew;
-    const fresh = () => ({ last: 0, started: null, next: 0, samples: [], reqs: [], seq: 0, running: 0, freeze: false, c: { prefill_tokens_total: 0, generation_tokens_total: 0, prompt_tokens_total: 0, prefix_cache_tokens_total: 0 }, h: { pre: { count: 0, sum: 0 }, dec: { count: 0, sum: 0 } } });
+    const fresh = () => ({
+      last: 0, started: null, next: 0, samples: [], reqs: [], seq: 0, running: 0, freeze: false,
+      genLive: 0, genStep: 0,
+      prefillLive: 0, prefillExpected: 0, prefillStep: 0, prefilling: 0,
+      c: { prefill_tokens_total: 0, generation_tokens_total: 0, prompt_tokens_total: 0, prefix_cache_tokens_total: 0 },
+      h: { pre: { count: 0, sum: 0 }, preForward: { count: 0, sum: 0 }, dec: { count: 0, sum: 0 } },
+    });
     const sim = window.__sim = {
       ...fresh(),
       init() { if (this.started == null) { this.started = srv() - (config.age ?? 0); this.first = this.next = srv(); } },
-      tick() { this.init(); while (!this.freeze && this.next <= srv()) { this.samples.push([this.next, 0, 0, this.running, 0, 0, 0, 50, 50000, 2 ** 30, 2 ** 30]); this.next += 2000; } },
-      finish({ computed, restored = 0, prefillS, gen = 0, decodeS = 0 }) {
+      tick() {
+        this.init();
+        while (!this.freeze && this.next <= srv()) {
+          if (this.prefilling) this.prefillLive = Math.min(this.prefillExpected, this.prefillLive + this.prefillStep);
+          if (this.genStep) this.genLive += this.genStep;
+          this.samples.push([this.next, this.genLive, this.prefillLive, this.running, 0, this.prefilling, 0, 50, 50000, 2 ** 30, 2 ** 30]);
+          this.next += 2000;
+        }
+      },
+      startPrefill({ expected = 32000, step = 2048 } = {}) {
+        this.running = 1; this.prefilling = 1; this.prefillLive = 0; this.prefillExpected = expected; this.prefillStep = step;
+      },
+      stopPrefill() { this.running = 0; this.prefilling = 0; this.prefillLive = 0; this.prefillStep = 0; },
+      finish({ computed, restored = 0, prefillS, restoreS = 0, gen = 0, decodeS = 0 }) {
         this.tick();
         this.c.prefill_tokens_total += computed; this.c.prompt_tokens_total += computed + restored; this.c.prefix_cache_tokens_total += restored; this.c.generation_tokens_total += gen;
-        this.h.pre.count++; this.h.pre.sum += prefillS; this.h.dec.count++; this.h.dec.sum += decodeS;
+        this.h.pre.count++; this.h.pre.sum += prefillS; this.h.preForward.count++; this.h.preForward.sum += Math.max(0, prefillS - restoreS); this.h.dec.count++; this.h.dec.sum += decodeS;
         this.last = Math.max(this.last + 1, srv());
-        this.reqs.push({ request_id: ++this.seq, model: 'org/test-model', t_ms: this.last, prompt_tokens: computed, cached_tokens: restored, prefill_seconds: prefillS, generated_tokens: gen, decode_seconds: decodeS, outcome: 'ok' });
+        this.reqs.push({ request_id: ++this.seq, model: 'org/test-model', t_ms: this.last, prompt_tokens: computed, cached_tokens: restored, prefill_seconds: Math.max(0, prefillS - restoreS), restore_seconds: restoreS, generated_tokens: gen, decode_seconds: decodeS, outcome: 'ok' });
       },
       restart() { this.tick(); Object.assign(this, fresh()); },
       body(since) {
@@ -70,9 +88,11 @@ function installStubs(config) {
         const hist = (x) => ({ count: x.count, sum: x.sum, bounds: [1], bucket_counts: [x.count, x.count] });
         return {
           counters: { ...this.c },
-          gauges: { requests_running: this.running, requests_waiting: 0, memory_mb: 50000, mlx_active_bytes: 2 ** 30, mlx_cache_bytes: 2 ** 30 },
-          histograms: { prefill_time_seconds: hist(this.h.pre), decode_time_seconds: hist(this.h.dec) }, sessions: [],
-          history: { interval_ms: 2000, capacity: 1800, started_ms: this.started, samples: this.samples.filter((r) => r[0] > since) },
+          gauges: { requests_running: this.running, requests_waiting: 0, requests_prefilling: this.prefilling, prefill_tokens_live: this.prefillLive, prefill_tokens_expected: this.prefillExpected, memory_mb: 50000, mlx_active_bytes: 2 ** 30, mlx_cache_bytes: 2 ** 30 },
+          histograms: { prefill_time_seconds: hist(this.h.pre), prefill_forward_time_seconds: hist(this.h.preForward), decode_time_seconds: hist(this.h.dec) }, sessions: [],
+          history: { started_ms: this.started, interval_ms: 2000, capacity: 1800,
+            fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'],
+            samples: this.samples.filter((r) => r[0] > since) },
           requests: this.reqs.filter((r) => r.t_ms > since),
         };
       },
@@ -103,20 +123,19 @@ function installStubs(config) {
         if (stub.hold) await stub.hold;
         if (stub.sim) return json(window.__sim.body(Number(url.searchParams.get('since') || 0)));
         if (stub.compact) {
-          // A decoding (or idle) server whose fourth poll sees one 12,000-token prefill finish after 10 s of prefilling.
+          // The history records a prompt stream before decoding; the fourth poll records its 12,000-token request log.
           const polls = stub.polls = (stub.polls ?? 0) + 1, now = Date.now(), origin = stub.origin ??= now, done = polls >= 4 ? 1 : 0;
           const since = Number(url.searchParams.get('since') || 0);
           const samples = [];
           for (let k = -39; origin + 2000 * k <= now; k++) {
-            const t = origin + 2000 * k, live = stub.compact === 'decode' && k >= -10;
-            samples.push([t, live ? 100 * (k + 10) : 0, 0, +live, 0, 0, 0, 60, 106787, 113 * 2 ** 30, 2 ** 28]);
+            const t = origin + 2000 * k, live = stub.compact === 'decode' && k >= -10, livePre = (stub.compact === 'prefill' && k >= -10) || (stub.compact === 'decode' && k >= -20 && k < -10);
+            samples.push([t, live ? 100 * (k + 10) : 0, livePre ? 2_400 * (k + (stub.compact === 'decode' ? 20 : 10)) : 0, +live || +livePre, 0, +livePre, 0, 60, 106787, 113 * 2 ** 30, 2 ** 28]);
           }
           const hist = (count, sum) => ({ count, sum, bounds: [1], bucket_counts: [count, count] });
           return json({
             counters: { prefill_tokens_total: 40000 + 12000 * done, generation_tokens_total: 9000 },
-            gauges: { requests_running: ['idle', 'waiting'].includes(stub.compact) ? 0 : 1, requests_prefilling: stub.compact === 'prefill' ? 1 : 0, requests_waiting: stub.compact === 'waiting' ? 1 : 0, memory_mb: 106787, mlx_active_bytes: 113 * 2 ** 30, mlx_cache_bytes: 2 ** 28 },
-            histograms: { prefill_time_seconds: hist(15 + done, 60 + 10 * done), decode_time_seconds: hist(15, 180) }, sessions: [],
-            history: { interval_ms: 2000, capacity: 1800, started_ms: now - 3 * 3600e3 - 12 * 60e3, samples: samples.filter((r) => r[0] > since) },
+            gauges: { requests_running: ['idle', 'waiting'].includes(stub.compact) ? 0 : 1, requests_prefilling: stub.compact === 'prefill' ? 1 : 0, prefill_tokens_live: stub.compact === 'prefill' ? 1000 : 0, prefill_tokens_expected: stub.compact === 'prefill' ? 12000 : 0, requests_waiting: stub.compact === 'waiting' ? 1 : 0, memory_mb: 106787, mlx_active_bytes: 113 * 2 ** 30, mlx_cache_bytes: 2 ** 28 },
+            histograms: { prefill_time_seconds: hist(15 + done, 60 + 10 * done), prefill_forward_time_seconds: hist(15 + done, 60 + 10 * done), decode_time_seconds: hist(15, 180) }, sessions: [],
             requests: done ? (stub.reqAt ??= now - 1000) > since ? [{ request_id: 12, model: 'org/test-model', t_ms: stub.reqAt, prompt_tokens: 12000, cached_tokens: 0, prefill_seconds: 10, generated_tokens: 0, decode_seconds: 0, outcome: 'ok' }] : [] : [],
           });
         }
@@ -202,59 +221,21 @@ async function simPage(browser, config = {}, urlPath = '/dashboard') {
 // The Dashboard's honesty bugs, against a server the test steers (see `sim` in installStubs).
 async function dashboardBugs(browser) {
   {
-    // One dot per finished request, at its own finish time, however many finish between two polls.
+    // The speed tile and prompt chart use the same sampled live rate; completion must not replace it with a slower whole-request average.
     const { page, errors, context } = await simPage(browser);
-    await page.selectOption('#dashWindow', '60');
-    await page.evaluate(() => { window.__stub.hold = new Promise((r) => { window.__stub.release = r; }); });
-    await adv(page, 2200, 200);
-    await page.evaluate(() => window.__sim.finish({ computed: 3001, prefillS: 0.08 }));
-    await adv(page, 1000, 200);
-    await page.evaluate(() => { window.__sim.finish({ computed: 2001, prefillS: 0.5 }); window.__stub.hold = null; window.__stub.release(); });
+    await page.evaluate(() => window.__sim.startPrefill({ expected: 32_000, step: 2_048 }));
+    await adv(page, 6000, 500);
+    assert.equal(await textOf(page, 'dashCmPre'), '1,024 tok/s');
+    assert.match(await textOf(page, 'dashCmPreS'), /^live,/);
+    const box = await page.locator('#dashCCpre').boundingBox();
+    await page.mouse.move(box.x + box.width - 10, box.y + 100);
+    await adv(page, 100, 50);
+    assert.match(await textOf(page, 'dashTip'), /Prompt speed[\s\S]*1,024 tokens\/s/);
+    await page.evaluate(() => { window.__sim.stopPrefill(); window.__sim.finish({ computed: 32_000, prefillS: 64 }); });
     await adv(page, 3000);
-    const dots = await dotsOf(page, 'dashCCpre');
-    assert.equal(dots.length, 2, 'two requests between polls are two dots');
-    assert.ok(dots[1].x > dots[0].x, 'each at its own finish time');
-    assert.equal(await textOf(page, 'dashCmPre'), '4,002 tok/s', 'the tile is the newest request, not a pool');
-    assert.match(await textOf(page, 'dashCmPreS'), /2,001 tokens/);
-    await adv(page, 6000);
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 2, 'later polls add no copies');
+    assert.equal(await textOf(page, 'dashCmPre'), '1,024 tok/s', 'keep the latest stream sample, not the 500 tok/s request average');
+    assert.match(await textOf(page, 'dashCmPreS'), /last live sample/);
     assert.deepEqual(errors, []);
-    await context.close();
-  }
-  {
-    // A request finishing after the newest sample is delivered again until a sample passes it: still one dot.
-    const { page, context } = await simPage(browser);
-    await page.evaluate(() => { window.__sim.freeze = true; window.__sim.finish({ computed: 3001, prefillS: 0.08 }); });
-    await adv(page, 8000);
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 1, 'a re-sent request is one dot');
-    await context.close();
-  }
-  {
-    // A tab hidden for minutes keeps every request that finished meanwhile as its own dot.
-    const { page, context } = await simPage(browser);
-    await setHidden(page, true);
-    for (let i = 0; i < 5; i++) { await page.evaluate(() => window.__sim.finish({ computed: 2000 + 100 * window.__sim.seq, prefillS: 1 })); await page.clock.runFor(30_000); }
-    await setHidden(page, false);
-    await adv(page, 3000);
-    const xs = (await dotsOf(page, 'dashCCpre')).map((d) => d.x);
-    assert.equal(xs.length, 5, 'five requests, five dots');
-    assert.deepEqual(xs, [...xs].sort((a, b) => a - b));
-    assert.equal(new Set(xs).size, 5);
-    await context.close();
-  }
-  {
-    // Pausing stops the polls; resuming fills in every request that finished meanwhile.
-    const { page, context } = await simPage(browser);
-    await page.click('#dashPause');
-    const before = (await metricsCalls(page)).length;
-    await page.evaluate(() => window.__sim.finish({ computed: 3000, prefillS: 1 }));
-    await adv(page, 6000, 2000);
-    await page.evaluate(() => window.__sim.finish({ computed: 4000, prefillS: 1 }));
-    await adv(page, 6000, 2000);
-    assert.equal((await metricsCalls(page)).length, before, 'no poll while paused');
-    await page.click('#dashPause');
-    await adv(page, 3000);
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 2, 'both requests are there after resuming');
     await context.close();
   }
   {
@@ -283,7 +264,7 @@ async function dashboardBugs(browser) {
     await adv(page, 4000);
     assert.equal(await textOf(page, 'dashCmPre'), '-', 'the old server\'s last request is not shown');
     assert.equal(await textOf(page, 'dashCmDec'), '-');
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 0, 'and its dot is gone');
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('No prompt speed sampled yet'), 'request-log rows do not add prompt-chart points');
     assert.match(await textOf(page, 'dashStatus'), /restarted/);
     assert.ok((await axisOf(page, 'dashCMem')).includes('restart'), 'the marker is drawn at the server\'s time (this server\'s clock is 10 min ahead)');
     await context.close();
@@ -295,8 +276,7 @@ async function dashboardBugs(browser) {
     await adv(page, 3000);
     await page.evaluate(() => { window.__sim.restart(); window.__sim.finish({ computed: 9000, prefillS: 3 }); });
     await adv(page, 4000);
-    const dots = await dotsOf(page, 'dashCCpre');
-    assert.equal(dots.length, 1, 'only the new server\'s request');
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('No prompt speed sampled yet'), 'the restart starts with no prompt samples');
     assert.equal(await textOf(page, 'dashCmPre'), '3,000 tok/s');
     assert.match(await textOf(page, 'dashStatus'), /restarted/);
     await adv(page, 70_000, 5000);
@@ -310,21 +290,25 @@ async function dashboardBugs(browser) {
     await context.close();
   }
   {
-    // A prompt mostly restored from the cache is labelled as such and is not a prefill speed.
+    // A mostly restored request is excluded from the tile fallback, and request logs no longer create chart points.
     const { page, context } = await simPage(browser);
     await page.evaluate(() => window.__sim.finish({ computed: 3001, prefillS: 0.08 }));
     await adv(page, 3000);
     await page.evaluate(() => window.__sim.finish({ computed: 71, restored: 2970, prefillS: 0.073 }));
     await adv(page, 3000);
-    const dots = await dotsOf(page, 'dashCCpre');
-    assert.equal(dots.length, 2);
-    assert.equal(await textOf(page, 'dashCmPre'), '37,513 tok/s', 'the tile keeps the last real prefill');
-    const box = await page.locator('#dashCCpre').boundingBox();
-    await page.mouse.move(box.x + dots[1].x, box.y + 40);
-    await adv(page, 100, 50);
-    const tip = await textOf(page, 'dashTip');
-    assert.match(tip, /71 read, 2,970 reused/);
-    assert.doesNotMatch(tip, /tokens\/s/, 'no speed is claimed for it');
+    assert.equal(await textOf(page, 'dashCmPre'), '37,513 tok/s');
+    assert.match(await textOf(page, 'dashCmPreS'), /3,001 tokens/);
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('No prompt speed sampled yet'));
+    await context.close();
+  }
+  {
+    // A short prefill that has no history sample still uses the corrected request-log forward-time fallback.
+    const { page, context } = await simPage(browser);
+    await page.evaluate(() => window.__sim.finish({ computed: 2000, restored: 500, prefillS: 3, restoreS: 2.7 }));
+    await adv(page, 3000);
+    assert.equal(await textOf(page, 'dashCmPre'), '6,667 tok/s', '2000 tokens over the 0.3 s forward, not the 3 s prefill');
+    assert.match(await textOf(page, 'dashCmPreS'), /2,000 tokens, 500 reused/);
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('No prompt speed sampled yet'), 'request averages are not plotted as stream samples');
     await context.close();
   }
   {
@@ -367,20 +351,22 @@ async function dashboardBugs(browser) {
     await none.context.close();
   }
   {
-    // The window can widen again, also while paused, and an unknown stored window falls back.
+    // The window trims streamed samples, and widening fetches older history again.
     const { page, context } = await simPage(browser);
     await page.selectOption('#dashWindow', '60');
-    await page.evaluate(() => window.__sim.finish({ computed: 3000, prefillS: 1 }));
+    await page.evaluate(() => window.__sim.startPrefill({ expected: 32_000, step: 2_048 }));
+    await adv(page, 6000);
+    await page.evaluate(() => window.__sim.stopPrefill());
     await adv(page, 90_000, 5000);
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 0, 'the 1 min window forgets the request');
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('No prompt speed sampled yet'), 'the 1 min window drops old stream samples');
     await page.selectOption('#dashWindow', '900');
     await adv(page, 3000);
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 1, 'widening brings it back');
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('2k'), 'widening restores the older streamed speeds');
     await page.click('#dashPause');
     await page.selectOption('#dashWindow', '3600');
     await adv(page, 100, 50);
     assert.ok((await axisOf(page, 'dashCCpre')).includes('-1h'), `the chart redraws while paused, labelled -1h (${await axisOf(page, 'dashCCpre')})`);
-    assert.equal((await dotsOf(page, 'dashCCpre')).length, 1);
+    assert.ok((await axisOf(page, 'dashCCpre')).includes('2k'));
     await context.close();
     const bad = await openPage(browser, '/dashboard', { mode: 'compact', sim: true, storage: { 'sushi-dash:window': '120' } }, true);
     assert.equal(await bad.page.inputValue('#dashWindow'), '300', 'a window the list lacks falls back to 5 min');
@@ -422,16 +408,15 @@ async function dashboardBugs(browser) {
     await context.close();
   }
   {
-    // Charts answer a tap and the keyboard, not only a mouse.
+    // The streamed prompt chart answers a tap and the keyboard, not only a mouse.
     const { page, context } = await simPage(browser, { contextOptions: { hasTouch: true } });
-    await page.evaluate(() => window.__sim.finish({ computed: 3000, prefillS: 1 }));
-    await adv(page, 3000);
-    const dots = await dotsOf(page, 'dashCCpre');
+    await page.evaluate(() => window.__sim.startPrefill({ expected: 32_000, step: 2_048 }));
+    await adv(page, 6000);
     const box = await page.locator('#dashCCpre').boundingBox();
     const tip = () => page.evaluate(() => document.getElementById('dashTip').style.display);
-    await page.touchscreen.tap(box.x + dots[0].x, box.y + dots[0].y);
+    await page.touchscreen.tap(box.x + box.width - 10, box.y + 100);
     await adv(page, 100, 50);
-    assert.equal(await tip(), 'block', 'a tap on a dot shows its tooltip');
+    assert.equal(await tip(), 'block', 'a tap on a streamed sample shows its tooltip');
     await adv(page, 2000);
     assert.equal(await tip(), 'block', 'and it stays until another tap');
     await page.touchscreen.tap(20, 20);
@@ -441,7 +426,7 @@ async function dashboardBugs(browser) {
     await page.focus('#dashCCpre');
     await page.keyboard.press('ArrowLeft');
     await adv(page, 100, 50);
-    assert.equal(await tip(), 'block', 'an arrow key steps to a point and shows it');
+    assert.equal(await tip(), 'block', 'an arrow key steps to a stream sample and shows it');
     await page.keyboard.press('Escape');
     await adv(page, 100, 50);
     assert.equal(await tip(), 'none');
@@ -789,6 +774,7 @@ async function chartAudit(browser) {
     assert.equal(await page.evaluate(() => document.activeElement === document.querySelectorAll('#dashWrites .hb')[1]), true);
     await page.keyboard.press('ArrowUp');
     assert.equal(await page.evaluate(() => document.activeElement === document.querySelector('#dashWrites .hb')), true, 'the arrows move along the rows');
+    await page.waitForFunction(() => document.getElementById('tip').classList.contains('show') && /^Attention memory\nWritten: /.test(document.getElementById('tip').textContent));
     assert.match(await tipText(page) ?? '', /^Attention memory\nWritten: /, 'a focused row shows its tip');
     const before = await page.$eval('#dashWrites .hb b', (b) => b.textContent);
     await page.waitForFunction((was) => document.querySelector('#dashWrites .hb b').textContent !== was, before, { timeout: 8000 });
@@ -1233,7 +1219,7 @@ async function main() {
     {
       // A gridline's label is that line's value: a 2,500 scale reads 1.875k, never a rounded neighbour (a count chart steps in whole numbers: see chartExtras).
       const sim = await simPage(browser);
-      await sim.page.evaluate(() => window.__sim.finish({ computed: 5000, prefillS: 2 }));
+      await sim.page.evaluate(() => window.__sim.startPrefill({ expected: 5000, step: 5000 }));
       await adv(sim.page, 3000);
       assert.deepEqual((await axisOf(sim.page, 'dashCCpre')).slice(0, 5), ['0', '625', '1.25k', '1.875k', '2.5k']);
       await sim.context.close();
@@ -1530,7 +1516,14 @@ async function main() {
     }
 
     {
-      const { page, errors, context } = await openPage(browser, '/dashboard', { compact: 'decode' });
+      const sim = await openPage(browser, '/dashboard', { sim: true, compact: 'decode' });
+      const page = sim.page;
+      await page.evaluate(() => {
+        const s = window.__sim;
+        s.genStep = 80;
+        s.startPrefill({ expected: 8000, step: 4000 });
+      });
+      await page.waitForFunction(() => window.__sim.samples.length >= 3);
       const axisTop = (id) => page.evaluate((canvas) => Math.max(0, ...(window.__axis[canvas] ?? []).filter((t) => /^\d+(\.\d+)?k?$/.test(t)).map((t) => parseFloat(t) * (t.endsWith('k') ? 1000 : 1))), id);
       await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
       const cards = await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart canvas')].map((cv) => ({ title: cv.closest('.card').querySelector('h2').firstChild.textContent, legends: cv.closest('.card').querySelectorAll('.legend').length, canvas: cv.id })));
@@ -1538,16 +1531,16 @@ async function main() {
       assert.deepEqual(cards.slice(0, 2).map((card) => card.legends), [0, 0], 'a single series needs no legend');
       assert.equal(new Set(cards.map((card) => card.canvas)).size, cards.length, 'every card draws on its own canvas');
       assert.equal(await page.evaluate(() => /\bdecode\b/i.test(document.getElementById('dashPanel').innerText)), false, 'the dashboard says generation, not decode (that is the technical name in a tooltip)');
-      // The Advanced view draws prefill and decode the way the Compact view does: one dot per finished request, decode on its own scale.
-      assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart .sub')].map((e) => e.textContent).slice(0, 2)), ['one point per finished request', 'while generating']);
+      // Both prompt and generation rates are sampled from history, each on its own scale.
+      assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart .sub')].map((e) => e.textContent).slice(0, 2)), ['live samples, gaps when idle', 'while generating']);
       await page.waitForFunction((id) => (window.__axis[id] ?? []).includes('2k'), cards[0].canvas, { timeout: 15000 });
       await page.waitForFunction((id) => (window.__axis[id] ?? []).length > 5, cards[1].canvas, { timeout: 15000 });
       const axis = await page.evaluate(() => window.__axis.dashCMem ?? []);
       assert.ok(axis.some((t) => /GiB machine memory/.test(t)), `the memory chart marks the machine's memory (${axis})`);
       const pre = await axisTop(cards[0].canvas), dec = await axisTop(cards[1].canvas);
       assert.ok(dec > 0 && dec * 4 <= pre, `each chart scales to its own series (prefill top ${pre}, decode top ${dec})`);
-      assert.deepEqual(errors, []);
-      await context.close();
+      assert.deepEqual(sim.errors, []);
+      await sim.context.close();
     }
 
     {
@@ -1609,14 +1602,11 @@ async function main() {
       // Decode: live from the history while generating; idle falls back to the since-start mean, labelled as such.
       assert.equal(await text('dashCmDec'), '50.0 tok/s');
       assert.equal(await text('dashCmDecS'), compact === 'decode' ? 'live' : 'average since start');
-      // Prefill is a per-request speed, never an instantaneous 0: the mean until a request is seen to finish (40,000 tokens
-      // in 60 s), then that request's own (12,000 tokens in 10 s).
-      assert.notEqual(await text('dashCmPre'), '0 tok/s');
-      assert.match(await text('dashCmPre'), /^667 tok\/s$/);
+      // The prompt chart records sampled history; when the prompt ends, the tile keeps its latest stream sample.
       await page.waitForFunction(() => /^1,200 tok\/s$/.test(document.getElementById('dashCmPre').innerText.trim()), null, { timeout: 15000 });
-      assert.match(await text('dashCmPreS'), /last request, .*12,000 tokens/);
+      assert.match(await text('dashCmPreS'), /last live sample/);
       await page.waitForFunction(() => (window.__axis.dashCCpre ?? []).includes('2k'), null, { timeout: 5000 });
-      assert.deepEqual(await page.evaluate(() => (window.__axis.dashCCpre ?? []).filter((t) => /request finished/.test(t))), [], 'the prefill chart plots the finished request');
+      assert.deepEqual(await page.evaluate(() => (window.__axis.dashCCpre ?? []).filter((t) => /request finished/.test(t))), [], 'the prompt chart plots samples, not request markers');
 
       assert.match(await text('dashCmMem'), /^104\.3 \/ 128 GiB$/);
       assert.ok(await page.evaluate(() => parseFloat(document.getElementById('dashCmMemBar').style.width)) > 80, 'the memory bar is used over the machine total');

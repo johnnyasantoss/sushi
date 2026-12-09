@@ -596,6 +596,7 @@ pub fn validateAndFinalize(
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
         .mtp = parsed.mtp_flag,
+        .drafter = if (parsed.no_drafter) false else if (parsed.drafter_dir != null) true else null,
         .vision = if (parsed.vision) true else if (parsed.no_vision) false else null,
         .models_dir = parsed.models_root,
         .no_update_check = parsed.no_update_check,
@@ -653,6 +654,7 @@ pub fn pinLaunchFlags(given: struct {
     no_continue_after_thought: bool = false,
     hf_cache: bool = false,
     port: ?u16 = null,
+    drafter: ?bool = null,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
@@ -662,6 +664,7 @@ pub fn pinLaunchFlags(given: struct {
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
     if (given.kv_quant) |q| locks.modelMut("kv_quant").pin("{s}", .{q});
     if (given.mtp) |m| locks.modelMut("mtp").pin("{s}", .{if (m) "on" else "off"});
+    if (given.drafter) |d| locks.modelMut("drafter").pin("{s}", .{if (d) "on" else "off"});
     if (given.memory_budget_tenths != 0) {
         var mbuf: [16]u8 = undefined;
         const text = bills_refusal.formatTenthsGb(&mbuf, given.memory_budget_tenths);
@@ -823,6 +826,18 @@ test "launch flags: --port pins server.port as typed, and no flag leaves it free
     try std.testing.expect(!model_settings_mod.launch_locks.port.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .port = 8080 });
     try std.testing.expectEqualStrings("8080", model_settings_mod.launch_locks.port.text());
+}
+
+test "launch flags: --drafter and --no-drafter pin the model's drafter key, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.model("drafter").?.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .drafter = true });
+    try std.testing.expectEqualStrings("on", model_settings_mod.launch_locks.model("drafter").?.text());
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .drafter = false });
+    try std.testing.expectEqualStrings("off", model_settings_mod.launch_locks.model("drafter").?.text());
 }
 
 test "launch flags: --no-update-check pins both automatic update checks, and no flag pins neither" {

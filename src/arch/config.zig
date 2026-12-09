@@ -20,7 +20,7 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
 /// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
 /// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks };
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, inkling_loop_banks };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {
@@ -86,6 +86,9 @@ pub const Facts = struct {
     /// Its requests keep state beside the KV cache that a prefix entry restores whole: the cache is hybrid, and its
     /// checkpoints thin by recency.
     state_beside_kv: bool = false,
+    /// Its cache entries carry a short-convolution window beside the KV: the per-slot SSM entries hold it, so the
+    /// trunk and the scheduler must allocate them even without a linear-attention interval.
+    conv_window: bool = false,
     /// It runs no MTP head: the engine's `[mtp]` line and head default do not apply.
     no_mtp_head: bool = false,
     /// The MTP settings and flags do not reach it.

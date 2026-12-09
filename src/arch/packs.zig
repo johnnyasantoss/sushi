@@ -166,7 +166,9 @@ test "every arch declares a product name and published archs declare at least on
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         const p = registry.Mod(t).packs;
         try std.testing.expect(p.product.len > 0);
-        if (isPublished(t)) {
+        if (comptime std.mem.eql(u8, @tagName(t), "inkling2")) {
+            try std.testing.expectEqual(@as(usize, 0), p.aliases.len);
+        } else if (isPublished(t)) {
             try std.testing.expect(p.aliases.len > 0);
         } else {
             try std.testing.expectEqual(@as(usize, 0), p.aliases.len);

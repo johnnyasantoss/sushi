@@ -2,7 +2,7 @@
 # sushi-test: tier=lib
 # Sourced by tests/lib/boot.sh and tests/run.sh: the model keys and the flag set of each shared boot.
 
-# model key (qwen4, mimo2, glm5, dsv41, hy4, step5) from a key or a config.json model_type; fails on anything else
+# model key (qwen4, mimo2, glm5, dsv41, hy4, step5, inkling2) from a key or a config.json model_type; fails on anything else
 sushi_model_key() {
     case "${1:-}" in
         qwen4 | qwen4_exp) echo qwen4 ;;
@@ -11,6 +11,7 @@ sushi_model_key() {
         dsv41 | deepseek_v41) echo dsv41 ;;
         hy4 | hy_v4_flash) echo hy4 ;;
         step5 | step5_vl) echo step5 ;;
+        inkling2 | inkling2_loop) echo inkling2 ;;
         *) return 1 ;;
     esac
 }

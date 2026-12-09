@@ -1160,6 +1160,31 @@ test "a model-opened think block latches from its own opener token" {
     try std.testing.expect(modelThinkOpener(.text, false, "<think>x") == null);
 }
 
+test "inkling split: the model's own think block divides reasoning from content" {
+    // The channel grammar each tag is one special token for (mlx-serve #1298):
+    // a streamed or whole reply splits at the tags, never through them.
+    const r = splitThinkBlock(.text, "<|content_thinking|>thinking here<|end_message|><|content_text|>The answer.", true, false);
+    try std.testing.expectEqualStrings("thinking here", r.reasoning_content.?);
+    try std.testing.expectEqualStrings("The answer.", r.content);
+    // A direct answer: the text tag opens content, no reasoning.
+    const d = splitThinkBlock(.text, "<|content_text|>Just the answer.", true, false);
+    try std.testing.expect(d.reasoning_content == null);
+    try std.testing.expectEqualStrings("Just the answer.", d.content);
+    // Length-truncated mid-thought: reasoning, never content.
+    const t = splitThinkBlock(.text, "<|content_thinking|>half a thought", true, false);
+    try std.testing.expectEqualStrings("half a thought", t.reasoning_content.?);
+    try std.testing.expectEqualStrings("", t.content);
+    // A message head before the channel is structure, not content.
+    const h = splitThinkBlock(.text, "<|message_model|><|content_thinking|>a thought<|end_message|><|content_text|>body", true, false);
+    try std.testing.expectEqualStrings("a thought", h.reasoning_content.?);
+    try std.testing.expectEqualStrings("body", h.content);
+    // The model's opener latches before the marker filter drops the tag.
+    try std.testing.expectEqualStrings(think_tags.INKLING_THINKING_TAG, modelThinkOpener(.text, false, think_tags.INKLING_THINKING_TAG).?);
+    try std.testing.expect(think_tags.isChannelMarkerToken(.text, think_tags.INKLING_TEXT_TAG));
+    try std.testing.expect(think_tags.isChannelMarkerToken(.text, think_tags.INKLING_END_TAG));
+    try std.testing.expect(!think_tags.isChannelMarkerToken(.text, "plain prose"));
+}
+
 test "heldThoughtSoFar: a held thought streams only while its start cannot move" {
     try testing.expectEqualStrings("The user asks", heldThoughtSoFar(.text, "The user asks\n</thi", true, false).?);
     try testing.expectEqualStrings("plan", heldThoughtSoFar(.text, "<think>plan", false, true).?);

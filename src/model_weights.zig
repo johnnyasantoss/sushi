@@ -923,6 +923,76 @@ pub fn readTensorArray(pool: *expert_io.IoPool, fd: std.c.fd_t, offset: u64, len
     return wrapFilledRegion(region, len, shape, dtype);
 }
 
+pub const SafetensorMeta = struct {
+    dtype: mlx.mlx_dtype,
+    ndim: usize,
+    shape: [16]c_int,
+    offset: u64,
+    bytes: usize,
+};
+
+fn safetensorsDtype(name: []const u8) ?struct { mlx.mlx_dtype, u64 } {
+    const table = [_]struct { []const u8, mlx.mlx_dtype, u64 }{
+        .{ "F32", .float32, 4 },   .{ "F16", .float16, 2 },   .{ "BF16", .bfloat16, 2 }, .{ "I64", .int64, 8 },
+        .{ "I32", .int32, 4 },     .{ "I16", .int16, 2 },     .{ "I8", .int8, 1 },       .{ "U64", .uint64, 8 },
+        .{ "U32", .uint32, 4 },    .{ "U16", .uint16, 2 },    .{ "U8", .uint8, 1 },      .{ "BOOL", .bool_, 1 },
+        .{ "C64", .complex64, 8 }, .{ "F8_E4M3", .uint8, 1 }, .{ "F8_E8M0", .uint8, 1 },
+    };
+    for (table) |row| if (std.mem.eql(u8, row[0], name)) return .{ row[1], row[2] };
+    return null;
+}
+
+pub fn parseSafetensorMeta(header: *const expert_io.SafetensorsHeader, meta: std.json.Value) !SafetensorMeta {
+    if (meta != .object) return error.InvalidSafetensorsTensor;
+    const dtype_value = meta.object.get("dtype") orelse return error.InvalidSafetensorsTensor;
+    const dims = meta.object.get("shape") orelse return error.InvalidSafetensorsTensor;
+    const offsets = meta.object.get("data_offsets") orelse return error.InvalidSafetensorsTensor;
+    if (dtype_value != .string or dims != .array or dims.array.items.len > 16 or offsets != .array or offsets.array.items.len != 2) return error.InvalidSafetensorsTensor;
+    const dtype, const itemsize = safetensorsDtype(dtype_value.string) orelse return error.UnsupportedSafetensorsDtype;
+    var shape: [16]c_int = undefined;
+    var bytes: u64 = itemsize;
+    for (dims.array.items, 0..) |dim, i| {
+        if (dim != .integer or dim.integer < 0 or dim.integer > std.math.maxInt(c_int)) return error.InvalidSafetensorsTensor;
+        shape[i] = @intCast(dim.integer);
+        bytes = try std.math.mul(u64, bytes, @intCast(dim.integer));
+    }
+    const lo = offsets.array.items[0];
+    const hi = offsets.array.items[1];
+    if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer or @as(u64, @intCast(hi.integer - lo.integer)) != bytes) return error.InvalidSafetensorsTensor;
+    return .{
+        .dtype = dtype,
+        .ndim = dims.array.items.len,
+        .shape = shape,
+        .offset = header.data_start + @as(u64, @intCast(lo.integer)),
+        .bytes = @intCast(bytes),
+    };
+}
+
+/// The `ParallelReader` counterpart of `readTensorArray`, for arch loaders that own a reader.
+pub fn readTensorArrayParallel(reader: *expert_io.ParallelReader, fd: std.c.fd_t, offset: u64, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
+    if (len == 0 or len < importFloor(mlx.engine.own_weights)) {
+        const host = try reader.allocator.alloc(u8, @max(len, 1));
+        defer reader.allocator.free(host);
+        try reader.fill(fd, host[0..len], offset);
+        return wrapSmallHostBytes(host, len, shape, dtype);
+    }
+    const region = try ownedRegion(len);
+    reader.fill(fd, region.ptr[0..len], offset) catch |err| {
+        destroyRegion(region);
+        return err;
+    };
+    return wrapFilledRegion(region, len, shape, dtype);
+}
+
+pub fn readSafetensor(reader: *expert_io.ParallelReader, fd: std.c.fd_t, header: *const expert_io.SafetensorsHeader, meta: std.json.Value) !mlx.mlx_array {
+    return (try readSafetensorArray(reader, fd, header, meta)).array;
+}
+
+pub fn readSafetensorArray(reader: *expert_io.ParallelReader, fd: std.c.fd_t, header: *const expert_io.SafetensorsHeader, meta: std.json.Value) !TensorArray {
+    const m = try parseSafetensorMeta(header, meta);
+    return readTensorArrayParallel(reader, fd, m.offset, m.bytes, m.shape[0..m.ndim], m.dtype);
+}
+
 pub const MappedRegion = struct { ptr: [*]align(std.heap.page_size_min) u8, len: usize };
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).

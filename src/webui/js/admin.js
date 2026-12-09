@@ -1,6 +1,6 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5" };
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5", inkling2_loop: "Inkling-2-Mini" };
 // A word the family has no level for (Qwen high/max, GLM medium/xhigh) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
@@ -10,6 +10,7 @@ function effortIsFold(row, d) {
 function effortTemplateText(family, sends) {
   if (family === "deepseek_v41") return `Reasoning Effort: ${sends} (range 1-100, the higher the value, the more thorough the reasoning)`;
   if (family === "glm5_next") return `Reasoning Effort: ${String(sends).charAt(0).toUpperCase()}${String(sends).slice(1)}`;
+  if (family === "inkling2_loop") return `Thinking effort level: ${({ low: "0.2", medium: "0.7", high: "0.9", xhigh: "0.99" })[sends] ?? sends}`;
   if (family === "qwen4_moe") return `Reasoning effort is set to ${sends}.`;
   if (sends === "low") return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
   if (sends === "xhigh") return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
@@ -289,6 +290,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Fewer bits fit a longer conversation in the same memory, at a small quality cost. 8-bit suits almost everyone.", ""],
     mtp: ["Speculative decoding", "The model drafts a few tokens ahead and verifies them in one step, for faster generation. Default: on where the model can.", "--mtp",
       "Usually makes generation faster at no cost to quality. Turn it off only to save a little memory or to compare speeds. It uses the model's own draft head (MTP).", ""],
+    drafter: ["DFlash2 drafter", "The model drafts a few tokens ahead with the DFlash2 assistant shipped beside the model files (dflash2/) and verifies them in one step, for faster generation. Default: on where the pack ships one.", "--drafter",
+      "Usually makes generation faster at no cost to quality. Turn it off to save a little memory or if answers come out wrong; it takes effect the next time the model loads.", ""],
     memory_budget_gb: ["Memory budget (GiB)", "Total RAM budget for this model when streaming from SSD: resident weights, expert cache, and serving all fit inside it. Supports 1 decimal place (e.g. 45.5).", "--memory-budget-gb",
       "Setting it makes the model run partly from the SSD within this total RAM cap, so it fits in less memory at some cost in speed. Leave it empty if the model fits in memory.", "total memory budget"],
     ssd_budget_gb: ["Memory for SSD streaming (GiB, deprecated)", "Deprecated (removed in Sushi 2.0): weights-only SSD streaming budget. Clear this and use Memory budget (GiB) instead.", "--ssd-budget-gb",
@@ -331,7 +334,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Only applies when LoopCD ω > 0 and pass depth is at least 2. Takes effect the next time the model loads.", "LoopCD-Hidden reference pass"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
-  const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
+  const COMMON = ["mtp", "drafter", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
   const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
@@ -393,7 +396,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
-  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
+  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" || key === "drafter" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
     if (spec.type !== "choice") return String(flag);

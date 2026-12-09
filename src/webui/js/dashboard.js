@@ -24,10 +24,10 @@
   });
   const series = { t: [], gen: [], pre: [], run: [], rep: [], wait: [], pref: [], batch: [], gpu: [], mem: [], act: [], cache: [], other: [], mhz: [], clk: [] }; // clk: the clock as a share of its top, filled at draw time
   const lastGen = new Map(); // request_id -> {gen, t}
-  const finished = []; // {t, rate, tokens, restored}: the prefill speed of each finished request, drawn as the prefill chart
   const reqs = []; // {t, computed, restored}: the prompt tokens of every request that read a prompt, for the cached-vs-computed bars
   const specReqs = []; // {t, mode, rounds, drafted, accepted}: each request that speculated, for the acceptance dots
   const lastReq = { pre: null, dec: null }; // {rate, tokens, t} of the latest finished request that has a speed
+  let lastLivePre = null; // latest sampled in-flight prefill speed; preferred to the slower whole-request average
   const seenReq = new Map(); // "id@t_ms" -> t_ms: the request log repeats a request until a history sample passes it
   let startedMs = 0, srvNow = 0, modelsKnown = false; // process start and the newest server time seen, both server clock
   // The server keeps the history (one sample per sampler tick); the page asks for what it has not seen, so a tab that
@@ -187,6 +187,7 @@
       push('t', t); push('gen', g); push('pre', p);
       push('run', run); push('rep', Math.max(0, run - pref)); push('wait', wait); push('pref', pref); push('batch', at(r, 'batch'));
       push('gpu', at(r, 'gpu')); push('mem', mem); push('act', act); push('cache', cache); push('other', Math.max(0, mem - act - cache)); push('mhz', at(r, 'mhz'));
+      if (pref > 0 && p > 0) lastLivePre = { t, rate: p, tokens: at(r, 'pre'), stream: true };
       if (run + wait > 0) lively = true;
       lastHistT = t; histPrev = r; rates = { gen: g, pre: p };
     }
@@ -195,15 +196,13 @@
   function trim(now) {
     const cut = now - windowMs();
     while (restarts.length && restarts[0] < now - 3600000) restarts.shift();
-    for (let i = finished.length; i--;) if (finished[i].t < cut) finished.splice(i, 1);
     while (reqs.length && reqs[0].t < cut) reqs.shift();
     while (specReqs.length && specReqs[0].t < cut) specReqs.shift();
     for (const [k, t] of seenReq) if (t < cut) seenReq.delete(k);
     while (series.t.length && series.t[0] < cut) for (const k in series) series[k].shift();
   }
 
-  // One entry per finished request from the server's log. A prefill speed needs an "ok" request with prefill time; a
-  // request that restored more than it computed is kept (hollow dot, its own label) but never feeds the tile.
+  // The request log supplies a fallback speed for prompts too short to appear in the sampled history.
   function ingestRequests(list) {
     for (const r of list) {
       const key = r.request_id + '@' + r.t_ms;
@@ -212,21 +211,25 @@
       if (r.spec?.drafted > 0) specReqs.push({ t: r.t_ms, ...r.spec });
       if (r.outcome !== 'rejected' && r.prompt_tokens + (r.cached_tokens || 0) > 0) reqs.push({ t: r.t_ms, computed: r.prompt_tokens, restored: r.cached_tokens || 0 });
       if (r.outcome === 'ok' && r.prefill_seconds > 0 && r.prompt_tokens > 0) {
+        // `prefill_seconds` already excludes the prefix restore (prefillComputeNs), so it is the forward time.
         const ev = { t: r.t_ms, rate: r.prompt_tokens / r.prefill_seconds, tokens: r.prompt_tokens, restored: r.cached_tokens || 0 };
-        finished.push(ev);
         if (ev.restored <= ev.tokens && (!lastReq.pre || ev.t >= lastReq.pre.t)) lastReq.pre = ev;
       }
       if (r.outcome !== 'rejected' && r.generated_tokens > 0 && r.decode_seconds > 0 && (!lastReq.dec || r.t_ms >= lastReq.dec.t)) lastReq.dec = { rate: r.generated_tokens / r.decode_seconds, tokens: r.generated_tokens, t: r.t_ms };
     }
-    finished.sort((a, b) => a.t - b.t); reqs.sort((a, b) => a.t - b.t); specReqs.sort((a, b) => a.t - b.t);
+    reqs.sort((a, b) => a.t - b.t); specReqs.sort((a, b) => a.t - b.t);
   }
   // A new process: its counters, request log and history start over, so nothing derived from the old one is kept.
   function forgetProcess() {
     histPrev = null; lastGen.clear(); propsAt = 0; prevWrites = null; prevExperts = null;
-    finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastReq.pre = lastReq.dec = null;
+    reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastReq.pre = lastReq.dec = null; lastLivePre = null;
   }
-  // Mean speed since the server started, shown until a request has finished while the page was watching.
+  // Since-start means are the last fallback when no live sample or finished request provides a rate.
   const meanRate = (c, h, tok, hist) => h[hist]?.sum > 0 && c[tok] > 0 ? { rate: c[tok] / h[hist].sum, tokens: c[tok], avg: true } : null;
+  const meanPrefillRate = (c, h) => {
+    const seconds = h.prefill_forward_time_seconds?.sum ?? h.prefill_time_seconds?.sum ?? 0;
+    return seconds > 0 && c.prefill_tokens_total > 0 ? { rate: c.prefill_tokens_total / seconds, tokens: c.prefill_tokens_total, avg: true } : null;
+  };
 
   function update(d, full) {
     const now = Date.now();
@@ -235,7 +238,7 @@
     const started = d.history?.started_ms || 0;
     if (full) {
       for (const k in series) series[k].length = 0;
-      finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null;
+      reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null; lastLivePre = null;
     }
     if (startedMs && started && started !== startedMs) {
       restarts.push(started); forgetProcess();
@@ -247,7 +250,8 @@
     clockMax = d.gauges?.gpu_clock_max_mhz || 0;
     syncGpuLegend();
     ingestRequests(d.requests ?? []);
-    srvNow = Math.max(lastHistT, ...finished.map(e => e.t), 0) || now;
+    if ((d.gauges?.requests_running || 0) + (d.gauges?.requests_waiting || 0) > 0) lively = true;
+    srvNow = lastHistT || now;
     trim(srvNow);
     let onDisk = 0;
     for (const p of modelProps.values()) if (p && typeof p === 'object') onDisk += p.settings?.prefix_cache?.disk_used_bytes || 0;
@@ -676,7 +680,7 @@
   const UNREACHABLE = 'server unreachable';
   function offlineTile(id) { setValue($(id), '-', ''); put($(id + '-s'), UNREACHABLE); putClass($(id + '-s'), 's'); }
 
-  // Decode and Prefill tiles, shared by both views: live while running, else the last request's rate, else the mean since start.
+  // Both views share the speed tiles: live rates win, then the last prefill sample or completed request, then the mean.
   // The unit is short (`tok/s`) because the eight-tile row wraps `tokens/s`; the tile's tip spells it out.
   function speedTiles({ d, now, gen, pre }, decId, preId) {
     if (feedOffline) { offlineTile(decId); offlineTile(preId); return; }
@@ -687,10 +691,10 @@
     put($(decId + '-s'), !dec ? 'nothing generated yet' : dec.live ? 'live' : dec.avg ? 'average since start' : since(dec));
     putClass($(decId + '-s'), 's' + (dec?.live ? ' live' : ''));
     const livePre = (g.requests_prefilling || 0) > 0 && pre > 0;
-    const last = lastReq.pre || meanRate(c, h, 'prefill_tokens_total', 'prefill_time_seconds');
+    const last = lastLivePre || lastReq.pre || meanPrefillRate(c, h);
     setValue($(preId), livePre ? fmt(pre, 0) : last ? fmt(last.rate, 0) : '-', livePre || last ? 'tok/s' : '');
     put($(preId + '-s'), livePre ? (g.prefill_tokens_expected ? `live, ${compact(g.prefill_tokens_live)} / ${compact(g.prefill_tokens_expected)} tokens` : 'live')
-      : !last ? 'no prompt read yet' : last.avg ? 'average since start' : `${since(last)}, ${fmtInt(last.tokens)} tokens${last.restored ? `, ${fmtInt(last.restored)} reused` : ''}`);
+      : !last ? 'no prompt read yet' : last.stream ? `last live sample, ${ago(srvNow - last.t)}` : last.avg ? 'average since start' : `${since(last)}, ${fmtInt(last.tokens)} tokens${last.restored ? `, ${fmtInt(last.restored)} reused` : ''}`);
     putClass($(preId + '-s'), 's' + (livePre ? ' live' : ''));
   }
 
@@ -919,34 +923,6 @@
     } else if (tipOwner === cv.id) hideTip();
   }
 
-  const mostlyRestored = e => e.restored > e.tokens;
-  // One dot (on a stem) per finished request, at the time it finished and the speed it prefilled at.
-  function eventChart(id, evs, color, tEnd) {
-    const f = frame(id, niceMax(Math.max(evs.length ? 1 : 100, ...evs.map(e => e.rate))), { tEnd }), { cv, ctx, hgt, padT, padB, X, Y } = f;
-    charts[id] = { xs: evs.map(e => X(e.t)), y: (padT + hgt - padB) / 2 };
-    if (!evs.length) { emptyNote(f, 'No request finished in this window yet'); if (tipOwner === cv.id) hideTip(); return; }
-    const hv = hover[id];
-    let near = -1, best = 24;
-    if (hv) evs.forEach((e, i) => { const dx = Math.abs(X(e.t) - hv.x); if (dx < best) { best = dx; near = i; } });
-    evs.forEach((e, i) => {
-      const x = Math.round(X(e.t)) + .5, y = Y(e.rate);
-      ctx.save(); ctx.strokeStyle = css(color); ctx.globalAlpha = .35; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x, Y(0)); ctx.lineTo(x, y); ctx.stroke(); ctx.restore();
-      ctx.beginPath(); ctx.arc(x, y, i === near ? 6 : 4.5, 0, 2 * Math.PI);
-      if (mostlyRestored(e)) { ctx.fillStyle = css('--surface'); ctx.fill(); ctx.strokeStyle = css(color); ctx.lineWidth = 2; ctx.stroke(); } // hollow: not a plain prefill speed
-      else { ctx.fillStyle = css(color); ctx.fill(); ctx.strokeStyle = css('--surface'); ctx.lineWidth = 1.5; ctx.stroke(); }
-    });
-    if (near < 0) { if (tipOwner === cv.id) hideTip(); return; }
-    const e = evs[near], r = cv.getBoundingClientRect(), row = (k, v) => `<div class="r near" style="grid-template-columns:1fr auto"><span>${k}</span><b>${v}</b></div>`;
-    const help = mostlyRestored(e) ? 'Mostly reused from the prompt cache. The time includes loading the saved part, so this is not a reading speed.'
-      : e.restored ? 'New prompt tokens divided by the time spent reading. That time includes loading the reused part, so the true speed is at least this.'
-      : 'The speed of one request: its prompt tokens divided by the time spent reading them.';
-    placeTip(r.left + X(e.t), r.top + hv.y, `<div class="t">${new Date(e.t).toLocaleTimeString()}</div>`
-      + (mostlyRestored(e) ? '' : row('Prompt speed', `${fmtInt(e.rate)} tokens/s`))
-      + row(e.restored ? 'Prompt tokens' : 'Prompt tokens read', e.restored ? `${fmtInt(e.tokens)} read, ${fmtInt(e.restored)} reused` : fmtInt(e.tokens))
-      + `<div class="h">${help}</div>${termHtml('prefill (tok/s)')}`, cv.id);
-  }
-
   const tip = document.createElement('div'); tip.id = 'dashTip'; $('panel').appendChild(tip);
   let tipOwner = null;
   function showTip(cv, x, y, tm, lines, i, near, opts) {
@@ -985,7 +961,7 @@
   const tps = v => fmt(v, v < 100 ? 1 : 0) + ' tokens/s', cnt = v => fmtInt(v), gb = v => fmt(v, 2) + ' GiB';
   const LABELS = {
     gen: { name: 'Generation speed', fmt: tps, help: 'Tokens generated per second across all requests, thinking included.', term: 'decode (tok/s)' },
-    pre: { name: 'Prompt speed', fmt: tps, help: 'Prompt tokens read per second. Text reused from the prompt cache is not counted.', term: 'prefill (tok/s)' },
+    pre: { name: 'Prompt speed', fmt: tps, help: 'Sampled every 2 seconds while the model is reading new prompt tokens. Gaps mean no prefill work.', term: 'prefill (tok/s)' },
     rep: { name: 'Generating', fmt: cnt, help: 'Requests generating tokens.', term: 'running minus prefilling requests' },
     pref: { name: 'Reading prompt', fmt: cnt, help: 'Requests reading their prompt before they start generating.', term: 'prefilling requests' },
     wait: { name: 'Waiting', fmt: cnt, help: 'Requests waiting their turn. Waiting that does not clear means more requests arrive than the server can answer at once.', term: 'waiting (queued) requests' },
@@ -1051,9 +1027,9 @@
     const ceil = memCeiling();
     const memOpts = ceil ? { max: ceil.gib, exact: true, dec: ceil.gib % 4 ? 1 : 0, ceiling: ceil.gib, ceilingLabel: `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'machine memory' : 'available to sushi'}` } : { dec: 1 };
     // Every time chart ends at the newest server time seen; a busy poll slides it there.
-    const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, finished[finished.length - 1]?.t ?? 0, specReqs[specReqs.length - 1]?.t ?? 0) || Date.now());
+    const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, specReqs[specReqs.length - 1]?.t ?? 0) || Date.now());
     const decOpts = { tEnd, smooth: true, gapZero: true, empty: 'Nothing generated in this window' };
-    if (on('c-cpre')) eventChart('c-cpre', finished, '--c2', tEnd);
+    if (on('c-cpre')) chart('c-cpre', [['pre', '--c2', true]], { ...decOpts, smooth: false, empty: 'No prompt speed sampled yet' });
     if (on('c-cdec')) chart('c-cdec', [['gen', '--c1', true]], decOpts);
     if (on('c-req')) chart('c-req', [['rep', '--c1'], ['pref', '--c2'], ['wait', '--text-3'], ['batch', '--c4']], { tEnd, count: true, stack: true, over: ['batch'] });
     if (on('c-gpuc')) { series.clk = series.mhz.map(v => clockMax ? 100 * v / clockMax : 0); chart('c-gpuc', gpuLines(), { tEnd, max: 100, exact: true, dec: 0, unit: '%', gapKeys: ['clk'] }); }

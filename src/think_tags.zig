@@ -75,7 +75,7 @@ fn indexOfThinkCloseTagIn(tags: *Tags, text: []const u8, from: usize) ?TagAt {
 }
 
 /// Where a thought's close stands in the text a stream holds.
-pub const ThoughtClose = struct { pos: usize, len: usize, is_channel: bool };
+pub const ThoughtClose = struct { pos: usize, len: usize, is_channel: bool, is_inkling: bool };
 
 /// Which family opened the current thought (`.any` when opened by the prompt template without a literal opener).
 pub const ThoughtStyle = enum { any, think, channel };
@@ -107,10 +107,23 @@ fn thoughtCloseIn(reading: Reading, buf: []const u8, complete: bool, style: Thou
         (if (tool_reading.firstOutsideCalls(buf, 0, true, &tags, .channel_close)) |c| c.pos else null)
     else
         null;
-    if (unresolved) |u| if (channel == null or u < channel.?) return null;
-    const t = think orelse return if (channel) |c| .{ .pos = c, .len = "<channel|>".len, .is_channel = true } else null;
-    if (channel) |c| if (c < t.pos) return .{ .pos = c, .len = "<channel|>".len, .is_channel = true };
-    return .{ .pos = t.pos, .len = t.len, .is_channel = false };
+    // Inkling's thought ends at its message end — a single special token, matched like the channel marker
+    // (an inkling content reply never reaches this arm, so no other family can meet it by accident).
+    const inkling = std.mem.indexOf(u8, buf, INKLING_END_TAG);
+    if (unresolved) |u| if ((channel == null or u < channel.?) and (inkling == null or u < inkling.?)) return null;
+    const t = think orelse {
+        if (channel) |c| if (inkling == null or c <= inkling.?) return .{ .pos = c, .len = "<channel|>".len, .is_channel = true, .is_inkling = false };
+        if (inkling) |ip| return .{ .pos = ip, .len = INKLING_END_TAG.len, .is_channel = false, .is_inkling = true };
+        return null;
+    };
+    var best = ThoughtClose{ .pos = t.pos, .len = t.len, .is_channel = false, .is_inkling = false };
+    if (channel) |c| {
+        if (c < best.pos) best = .{ .pos = c, .len = "<channel|>".len, .is_channel = true, .is_inkling = false };
+    }
+    if (inkling) |ip| {
+        if (ip < best.pos) best = .{ .pos = ip, .len = INKLING_END_TAG.len, .is_channel = false, .is_inkling = true };
+    }
+    return best;
 }
 
 /// Start of the backtick run that opens a code span still unpaired at the end of `text`, or null. A model writing
@@ -793,22 +806,36 @@ pub const ThinkSplit = struct {
     }
 };
 
-/// True when a rendered generation prompt ends inside a think block the
 /// A think block the MODEL opens when the template did not: a bare `<think>` token, or
 /// Gemma 4's TWO tokens, the `<|channel>` marker (dropped from visible deltas) then the
 /// word `thought`. `channel_armed` = the previous delta was that marker and nothing visible
 /// has been emitted. Returns the opener to seed `think_buf` with.
 pub fn modelThinkOpener(reading: Reading, channel_armed: bool, token_text: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, std.mem.trimEnd(u8, token_text, "\n"), reading.open())) return reading.open();
+    if (std.mem.eql(u8, token_text, INKLING_THINKING_TAG)) return INKLING_THINKING_TAG;
     if (channel_armed and reading.readsChannel() and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
     return null;
 }
+
+/// Inkling's channel tags — each one special token in the pack's vocabulary, so
+/// exact-match filtering and latching at the delta level are complete (a tag can
+/// never be split across deltas). The think opener latches before the marker
+/// filter below, so its bytes seed the thought instead of being dropped.
+pub const INKLING_THINKING_TAG = "<|content_thinking|>";
+pub const INKLING_TEXT_TAG = "<|content_text|>";
+pub const INKLING_END_TAG = "<|end_message|>";
+pub const INKLING_MODEL_TAG = "<|message_model|>";
 
 /// Control-channel marker TOKENS that must never appear in a visible stream
 /// delta. Every entry is a single special token in its family's vocab, so
 /// exact-match filtering at the delta level is complete — a marker can't be
 /// split across deltas. Shared by every streaming surface's flush path.
 pub fn isChannelMarkerToken(reading: Reading, tt: []const u8) bool {
+    // Inkling's channel tags: structure, never visible delta text. The think
+    // opener latches before this filter, so its bytes are kept by the latch;
+    // everything else here is dropped from the content arm.
+    if (std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
+        std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG)) return true;
     if (reading.readsChannel() and (std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>"))) return true;
     return std.mem.eql(u8, tt, reading.open()) or std.mem.eql(u8, tt, reading.close());
 }
@@ -948,6 +975,37 @@ fn trimTrailingThinkClosersIfPresent(reading: Reading, content: []const u8) []co
 
 pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
     var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    // Inkling style (ported from mlx-serve's splitInklingChannels): the model
+    // opens its own block — <|content_thinking|>reasoning<|end_message|>
+    // [<|content_text|>]content<|end_message|> — and every tag is one special
+    // token, so a thought cut mid-way is reasoning, never content.
+    var ihead = std.mem.trimStart(u8, text, "\n ");
+    if (std.mem.startsWith(u8, ihead, INKLING_END_TAG)) ihead = ihead[INKLING_END_TAG.len..];
+    if (std.mem.startsWith(u8, ihead, INKLING_MODEL_TAG)) ihead = ihead[INKLING_MODEL_TAG.len..];
+    if (std.mem.startsWith(u8, ihead, INKLING_THINKING_TAG)) {
+        const body = ihead[INKLING_THINKING_TAG.len..];
+        const reasoning_end = std.mem.indexOf(u8, body, INKLING_END_TAG);
+        const reasoning = std.mem.trim(u8, body[0 .. reasoning_end orelse body.len], "\n ");
+        if (reasoning_end == null) {
+            // Length-truncated mid-thought: reasoning, never content.
+            return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
+        }
+        var content = std.mem.trimStart(u8, body[reasoning_end.? + INKLING_END_TAG.len ..], "\n ");
+        if (std.mem.startsWith(u8, content, INKLING_END_TAG)) content = content[INKLING_END_TAG.len..];
+        if (std.mem.startsWith(u8, content, INKLING_MODEL_TAG)) content = content[INKLING_MODEL_TAG.len..];
+        if (std.mem.startsWith(u8, content, INKLING_TEXT_TAG)) content = content[INKLING_TEXT_TAG.len..];
+        if (std.mem.indexOf(u8, content, INKLING_END_TAG)) |em| content = content[0..em];
+        return .{
+            .reasoning_content = if (reasoning.len > 0) reasoning else null,
+            .content = std.mem.trim(u8, content, "\n "),
+        };
+    }
+    if (std.mem.startsWith(u8, ihead, INKLING_TEXT_TAG)) {
+        // A direct answer: no thought, the text tag opens the content.
+        var content = ihead[INKLING_TEXT_TAG.len..];
+        if (std.mem.indexOf(u8, content, INKLING_END_TAG)) |em| content = content[0..em];
+        return .{ .reasoning_content = null, .content = std.mem.trim(u8, content, "\n ") };
+    }
     const open_len = thinkOpenLenAt(reading, text);
     const has_chan_open = reading.readsChannel() and std.mem.startsWith(u8, text, "<|channel>thought");
     const chan_close = if (has_chan_open or (opened_by_template and open_len == null))
@@ -1276,6 +1334,18 @@ fn splitTrailingOpenThought(clean: []const u8, open: ?ThinkOpen) struct { vis: [
 
 /// Decompose the slice immediately after a closing think/channel tag in the plain stream's `think_buf`.
 pub fn parseCloseTail(reading: Reading, allocator: std.mem.Allocator, after: []const u8) !CloseTail {
+    // Inkling's post-thought content (its own channel grammar, mlx-serve's splitInklingChannels): a
+    // leading text tag is structure, not content, and the message's end tag cuts what follows it, so
+    // neither reaches the reply.
+    {
+        const lead = std.mem.trimStart(u8, after, "\n ");
+        if (std.mem.startsWith(u8, lead, INKLING_TEXT_TAG) or std.mem.indexOf(u8, after, INKLING_END_TAG) != null) {
+            var content = lead;
+            if (std.mem.startsWith(u8, content, INKLING_TEXT_TAG)) content = content[INKLING_TEXT_TAG.len..];
+            if (std.mem.indexOf(u8, content, INKLING_END_TAG)) |em| content = content[0..em];
+            return .{ .content = std.mem.trim(u8, content, "\n ") };
+        }
+    }
     const start = skipContentChannelTag(reading, after, 0);
     const s = after[start..];
     if (s.len == 0) return .{};

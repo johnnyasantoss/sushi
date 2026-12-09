@@ -10,6 +10,7 @@ const driver = @import("driver.zig");
 const hessians = @import("hessians.zig");
 const layer_stage = @import("layer_stage.zig");
 const pack = @import("pack.zig");
+const shard = @import("shard.zig");
 const source = @import("source.zig");
 const stages_mod = @import("stages.zig");
 const trunk_mod = @import("trunk.zig");
@@ -121,6 +122,18 @@ fn configFloat(allocator: std.mem.Allocator, config: []const u8, key: []const u8
         .integer => |i| @floatFromInt(i),
         else => error.SourceConfigInvalid,
     };
+}
+
+/// Inkling-2's softcaps on the down projection's input (`text_config`), which its forward applies
+/// between the gate/up decode and the down projection; every other arch runs the plain SwiGLU.
+/// Declared caps must be finite and positive: an uncapped fallback would sum the down Hessian over
+/// activations the runtime never feeds it.
+fn softcapsFor(allocator: std.mem.Allocator, arch: source.Arch, config: []const u8) !?hessians.Softcaps {
+    if (arch != .inkling2) return null;
+    const beta = try configFloat(allocator, config, "mlp_gate_softcap");
+    const lin = try configFloat(allocator, config, "mlp_up_softcap");
+    if (!std.math.isFinite(beta) or !std.math.isFinite(lin) or beta <= 0 or lin <= 0) return error.SourceConfigInvalid;
+    return .{ .beta = beta, .lin = lin };
 }
 
 pub const TrunkError = struct { name: []u8, rel_err: f64 };
@@ -348,7 +361,7 @@ pub const Capture = struct {
         var map = try layer_stage.PackMap.scan(self.allocator, self.io, info.pack_dir);
         defer map.deinit();
         try layer_stage.writeGlobals(self.allocator, self.io, &map, self.scratch);
-        try layer_stage.writePlaceholderExperts(self.allocator, self.io, self.scratch, info.geom, info.rate, info.dec);
+        try layer_stage.writePlaceholderExperts(self.allocator, self.io, self.scratch, shard.prefixFor(info.arch), info.geom, info.rate, info.dec);
         if (self.batches.len == 0) {
             // The re-rounded trunk batches windows as its reference does; the other trunks keep one window per forward.
             self.batches = try trunk_mod.batchPlan(self.allocator, self.windows.starts, if (info.trunk_gptq or info.trunk_stq != null) trunk_mod.batch_tokens else 0);
@@ -649,6 +662,8 @@ pub const Capture = struct {
             try self.logDrift(layer);
         }
         self.rows_h = try hessians.RowsHessians.init(self.allocator, self.hessianStream(), self.src, layer, false, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
+        self.rows_h.?.arch = info.arch;
+        self.rows_h.?.softcaps = try softcapsFor(self.allocator, info.arch, info.source_config);
         if (self.rows_f) |f| self.rows_h.?.xf = f.x;
         return self.rows_h.?.hessianSource();
     }
@@ -732,8 +747,13 @@ pub const Capture = struct {
         if (self.rows_trace) |list| try list.append(self.allocator, try copyRows(self.allocator, self.s, self.rows.?));
         if (self.rows_f != null) try self.logDrift(layer);
         const hs = self.hessianStream();
+        const caps = try softcapsFor(self.allocator, info.arch, info.source_config);
         self.rows_h = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.geom, self.rows.?.x, self.rows.?.ids, self.rows.?.topk);
+        self.rows_h.?.arch = info.arch;
+        self.rows_h.?.softcaps = caps;
         self.rows_hd = try hessians.RowsHessians.init(self.allocator, hs, self.src, layer, false, info.geom, self.rows_c.?.x, self.rows_c.?.ids, self.rows_c.?.topk);
+        self.rows_hd.?.arch = info.arch;
+        self.rows_hd.?.softcaps = caps;
         if (self.rows_f) |f| {
             self.rows_h.?.xf = f.x;
             self.rows_hd.?.xf = f.x;
@@ -2359,6 +2379,7 @@ test "capture: a calibration window's forward runs on the cut Qwen pack, bound a
         .pack_abs = "",
         .source_dir_abs = "",
         .source_config = "",
+        .arch = .qwen4_exp,
         .geom = .{ .experts = 0, .hidden = 0, .inter = 0 },
         .layers = 0,
         .layer_full = &.{},

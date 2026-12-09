@@ -109,6 +109,9 @@ pub const LoadOverrides = struct {
     ctx: u32 = 0,
     kv_quant: ?kv_quant_mod.KVQuantConfig = null,
     mtp: ?bool = null,
+    /// model-settings.json `drafter`: true loads this pack's DFlash2 sidecar, false never does (per-model
+    /// `--no-drafter`), null = the engine default (the in-dir probe, unless the arch is `dflash_by_flag`).
+    drafter: ?bool = null,
     /// Per-model `memory_budget_gb` (tenths of GiB, the `--memory-budget-gb` unit) from model-settings.json; 0 = none.
     memory_budget_tenths: u32 = 0,
     /// Per-model `ssd_budget_gb` (GiB, the deprecated `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
@@ -434,6 +437,8 @@ pub const ModelConfig = struct {
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
     step5: ?arch_config.OwnConfig("step5") = null,
+    /// inkling2_loop's own geometry, parsed once from config.json.
+    inkling2: ?arch_config.OwnConfig("inkling2") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,
@@ -1025,6 +1030,7 @@ pub const ModelConfig = struct {
     }
 
     pub fn expertLayerCount(self: *const ModelConfig) u32 {
+        if (self.inkling2) |c| return c.layers;
         if (self.moe_layer_count) |n| return n;
         const end: u32 = if (self.last_moe_layer_excl) |e| e else self.num_hidden_layers;
         return end -| self.first_k_dense_replace;
@@ -1187,7 +1193,7 @@ pub const ModelConfig = struct {
     /// The routed-expert geometry every streamed store, cache and bill reads, returning
     /// `error.InvalidExpertGeometry` if any geometry count exceeds `u16`.
     pub fn checkedExpertGeometry(self: *const ModelConfig) error{InvalidExpertGeometry}!expert_quant.Geometry {
-        const layers = std.math.cast(u16, self.num_hidden_layers) orelse return error.InvalidExpertGeometry;
+        const layers = std.math.cast(u16, if (self.inkling2 != null) self.expertLayerCount() else self.num_hidden_layers) orelse return error.InvalidExpertGeometry;
         const experts = std.math.cast(u16, self.num_experts) orelse return error.InvalidExpertGeometry;
         const first_moe = std.math.cast(u16, self.first_k_dense_replace) orelse return error.InvalidExpertGeometry;
         var inter = self.moe_intermediate_size;
@@ -1373,6 +1379,7 @@ pub const ModelConfig = struct {
     /// `ctx.ssm_entries`.
     pub fn needsSsmEntries(self: *const ModelConfig) bool {
         if (self.fact("kda_state")) return false; // the state belongs to the request
+        if (self.fact("conv_window")) return true; // the short-conv window rides the entries, not an interval
         return self.full_attention_interval > 0;
     }
 

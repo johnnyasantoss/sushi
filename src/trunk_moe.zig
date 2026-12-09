@@ -533,6 +533,33 @@ pub fn moeMLPStreamed(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, mw: *con
     return self.moeMLP2WithRouter(x, x, mw, null, false, .{ .ctx = ctx, .layer = layer }, null);
 }
 
+/// A streamed route whose SITU softcaps select the compute: the engine's spec-route and the
+/// composed chain both assume the plain geometry, so the caps take the `moeSitu` slab arm
+/// (`Inkling2StreamingNeedsExl3` where no EXL3 slab serves the layer).
+pub fn moeMLPStreamedWithRouting(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    expert_x: mlx.mlx_array,
+    mw: *const MoeMlpWeights,
+    layer: u16,
+    inds: mlx.mlx_array,
+    norm_scores: mlx.mlx_array,
+    router_logits: mlx.mlx_array,
+    gate_softcap: f32,
+    up_softcap: f32,
+) !mlx.mlx_array {
+    return streamedMoeResult(
+        self,
+        .{ .ctx = ctx, .layer = layer },
+        expert_x,
+        inds,
+        norm_scores,
+        router_logits,
+        mw,
+        .{ gate_softcap, up_softcap },
+    );
+}
+
 pub const StreamMoe = struct {
     stream_ctx: MoeStreamCtx,
     expert_x: mlx.mlx_array,
@@ -545,6 +572,9 @@ pub const StreamMoe = struct {
     picked: mlx.mlx_array = .{ .ctx = null },
     map: ?[]const i32,
     detail: expert_metrics.RouteDetail,
+    /// Inkling-2's SITU softcaps ride the streamed route: the slab arm runs `moeSitu` with them
+    /// instead of the composed chain, and the row arm cannot serve them at all.
+    situ_caps: ?[2]f32 = null,
 
     fn retain(self: *const StreamMoe) !StreamMoe {
         var out = self.*;
@@ -592,7 +622,7 @@ fn swapMissedExperts(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16
     }
 }
 
-fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, router_logits: mlx.mlx_array, mw: *const MoeMlpWeights) anyerror!mlx.mlx_array {
+fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, router_logits: mlx.mlx_array, mw: *const MoeMlpWeights, situ_caps: ?[2]f32) anyerror!mlx.mlx_array {
     try arch_state_mod.flushDeferred(self, stream_ctx.ctx);
     const engine = self.expert_stream orelse return error.MissingExpertStream;
     var detail = expert_metrics.RouteDetail{};
@@ -634,7 +664,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         try mlx.check(mlx.mlx_array_eval(expert_x));
         detail.x_wait_ns = sync_clock.lap();
     }
-    const spec_route = if (!dry and expertSpecApplies(self.imatrix != null, mlx.getShape(inds))) try engine.specRoute(stream_ctx.layer) else null;
+    const spec_route = if (!dry and situ_caps == null and expertSpecApplies(self.imatrix != null, mlx.getShape(inds))) try engine.specRoute(stream_ctx.layer) else null;
     var spec_picked = mlx.mlx_array{ .ctx = null };
     defer if (spec_picked.ctx != null) {
         _ = mlx.mlx_array_free(spec_picked);
@@ -707,6 +737,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         .picked = spec_picked,
         .map = spec_host,
         .detail = detail,
+        .situ_caps = situ_caps,
     };
     // A lossy pick defers only when the GPU made it: the host pick then runs at verify.
     if (stream_ctx.deferred) |target| if (spec_host != null and (swap_logits.ctx == null or spec_picked.ctx != null)) {
@@ -749,7 +780,14 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
     defer if (routed_ids.len > 0) self.allocator.free(routed_ids);
     if (!dry and swap_logits.ctx != null) try swapMissedExperts(self, engine, stream_ctx.layer, occurrences, swap_logits, expert_plan.pick_tolerance);
     detail.read_ns = sync_clock.lap();
-    if (!dry) engine.noteRoute(stream_ctx.layer, self.moe_layers.?[stream_ctx.layer].attn == .full, detail);
+    if (!dry) {
+        // Inkling-2 builds no `moe_layers` table; its global-layer facts answer instead.
+        const full_attn = if (self.moe_layers) |layers|
+            layers[stream_ctx.layer].attn == .full
+        else
+            self.config.isGlobalLayer(stream_ctx.layer);
+        engine.noteRoute(stream_ctx.layer, full_attn, detail);
+    }
     var prepared = if (dry) blk: {
         const layer_st = &engine.layers[stream_ctx.layer];
         const has_ws = if (layer_st.grouped != null)
@@ -800,17 +838,32 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
         const slab_inds = try mlx.newData(remapped_host.ptr, inds_shape, .int32);
         defer _ = mlx.mlx_array_free(slab_inds);
         const mw_slab = if (prepared.ragged) |bank| moe_stream_compute.raggedMoeWeights(mw, &prepared.quant_raw, bank) else slabMoeWeights(mw, &prepared.quant_raw);
-        const slab_result = try self.moeMLP2WithRouter(expert_x, expert_x, &mw_slab, null, false, null, .{
-            .inds = slab_inds,
-            .norm_scores = norm_scores,
-            .imatrix = tap,
-            .shared_gated = shared_early,
-        });
+        const slab_result = if (work.situ_caps) |caps|
+            try sushi_exl3.moeSitu(
+                self.s,
+                expert_x,
+                mw_slab.routedBank(),
+                slab_inds,
+                norm_scores,
+                self.config.expertDecode(),
+                false,
+                caps[0],
+                caps[1],
+            )
+        else
+            try self.moeMLP2WithRouter(expert_x, expert_x, &mw_slab, null, false, null, .{
+                .inds = slab_inds,
+                .norm_scores = norm_scores,
+                .imatrix = tap,
+                .shared_gated = shared_early,
+            });
         errdefer _ = mlx.mlx_array_free(slab_result);
         if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
         try handOffStreamedResult(slab_result, rows);
         return slab_result;
     }
+    // The row arm has no SITU geometry: only an EXL3 slab can run the caps.
+    if (work.situ_caps != null) return error.Inkling2StreamingNeedsExl3;
     const remapped_inds = try mlx.newData(remapped_host.ptr, &[_]c_int{ rows, topk }, .int32);
     defer _ = mlx.mlx_array_free(remapped_inds);
     const x_shape = mlx.getShape(expert_x);
@@ -1284,7 +1337,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
         norm_scores = cast_scores;
     }
 
-    if (stream_ctx) |info| return streamedMoeResult(self, info, expert_x, inds, norm_scores, router_logits, mw);
+    if (stream_ctx) |info| return streamedMoeResult(self, info, expert_x, inds, norm_scores, router_logits, mw, null);
     if (moeDumpDir() != null) {
         moeDumpTensor(self.s, "x", forward_diag.moe_dump_layer, expert_x);
         if (router_logits.ctx != null) moeDumpTensor(self.s, "rlogits", forward_diag.moe_dump_layer, router_logits);

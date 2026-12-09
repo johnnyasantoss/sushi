@@ -10,10 +10,11 @@ pub const Arch = enum {
     deepseek_v41,
     hy_v4_flash,
     step5_vl,
+    inkling2,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
-            .qwen4_exp, .mimo_v2 => 8,
+            .qwen4_exp, .mimo_v2, .inkling2 => 8,
             .glm5_next => 6,
             .deepseek_v41 => 4,
             .hy_v4_flash, .step5_vl => 6,
@@ -24,6 +25,7 @@ pub const Arch = enum {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 64,
             .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl => 128,
+            .inkling2 => 64,
         };
     }
 
@@ -34,6 +36,9 @@ pub const Arch = enum {
             .glm5_next => "model.language_model",
             .deepseek_v41 => "layers",
             .hy_v4_flash, .step5_vl => "model.layers",
+            // Inkling-2 serves and converts under the checkpoint's own names; its MTP head is the
+            // standalone `mtp.safetensors` sidecar, never a prefixed expert shard.
+            .inkling2 => "model.llm",
         };
     }
 };
@@ -103,6 +108,7 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
     if (std.mem.eql(u8, mt, "hy_v4_flash")) return .hy_v4_flash;
     if (std.mem.eql(u8, mt, "step5_vl") or std.mem.eql(u8, mt, "step5")) return .step5_vl;
+    if (std.mem.eql(u8, mt, "inkling2_loop") or std.mem.eql(u8, mt, "inkling2_loop_text")) return .inkling2;
     return error.ArchitectureUnsupported;
 }
 
@@ -181,6 +187,15 @@ pub fn e2m1Value(nibble: u4) f32 {
 pub fn e8m0Value(code: u8) !f32 {
     if (code == 0) return 0.0;
     if (code == 255) return error.NonFiniteSourceWeight;
+    return @bitCast(@as(u32, code) << 23);
+}
+
+/// UE8M0 as the reference NVFP4/MXFP8 decoder reads it: `2^(code - 127)` for every
+/// code but the NaN byte — including 0, which is `2^-127`, not zero (the KV/MXFP4
+/// reader above treats 0 as zero; the two formats genuinely differ here).
+pub fn ue8m0Scale(code: u8) !f32 {
+    if (code == 255) return error.NonFiniteSourceWeight;
+    if (code == 0) return 0x1p-127;
     return @bitCast(@as(u32, code) << 23);
 }
 
@@ -379,6 +394,21 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
                 return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = false } };
             }
             return .retain_source;
+        },
+        .inkling2 => {
+            // The vision tower and the router stay as stored (the engine reads both raw);
+            // everything else the switch reaches is a 2-D BF16 `.weight` under `model.llm.`
+            // (embed, unembed, the split attention projections). Norms, the sconv taps, the
+            // clip scales, `rel_logits_proj`, the controllers (`*_weight`, no dot) and the
+            // F32 queries are filtered by the dtype/rank/suffix gate above.
+            if (std.mem.startsWith(u8, key, "model.visual.") or
+                std.mem.endsWith(u8, key, ".mlp.gate.weight") or
+                shape[0] < 32 or shape[1] % 64 != 0)
+            {
+                return .retain_source;
+            }
+            const gs: u32 = if (shape[1] % trunk_group == 0) trunk_group else 64;
+            return .{ .affine = .{ .bits = trunk_bits, .group_size = gs, .override_in_config = gs != trunk_group } };
         },
     }
 }
@@ -602,6 +632,90 @@ pub const SafetensorsSource = struct {
                 const wkey = try std.fmt.bufPrint(&key_buf, "{s}.{d}.ffn.experts.{d}.{s}.weight", .{ pfx, layer, expert, name });
                 const skey = try std.fmt.bufPrint(&skey_buf, "{s}.{d}.ffn.experts.{d}.{s}.scale", .{ pfx, layer, expert, name });
                 try self.readMxfp4Public(allocator, wkey, "I8", skey, "F8_E8M0", out_dim, in_dim, dst_public);
+            },
+            .inkling2 => {
+                // The official checkpoint stores the routed experts quantized per layer: NVFP4
+                // (U8 nibble-packed in-dim, E4M3 block scales per 16, an F32 `amax`/`outer_scale_denominator`
+                // global per expert) on layers 0..19, MXFP8 (E4M3 weights, U8 UE8M0 scales per 32) above.
+                // `w13` fuses gate rows (stored even) and up rows (stored odd); `w2` is down as stored.
+                if (mtp) return error.ExpertIndexUnsupported;
+                const w13 = role != .down;
+                const leaf: []const u8 = if (w13) "w13_weight" else "w2_weight";
+                const key = try std.fmt.bufPrint(&key_buf, "model.llm.layers.{d}.mlp.experts.{s}", .{ layer, leaf });
+                const loc = self.tensors.get(key) orelse return error.MissingTensor;
+                if (loc.shape.len != 3) return error.BadShape;
+                const rows: usize = if (w13) out_dim * 2 else out_dim;
+                const cols: usize = in_dim;
+                if (rows == 0 or cols == 0 or expert >= loc.shape[0] or loc.shape[1] != rows) return error.BadShape;
+                const nvfp4 = std.mem.eql(u8, loc.dtype, "U8");
+                if (!nvfp4 and !std.mem.eql(u8, loc.dtype, "F8_E4M3")) return error.UnknownDtype;
+                if (nvfp4 and cols % 16 != 0) return error.GeometryUnsupported;
+                if (!nvfp4 and cols % 32 != 0) return error.GeometryUnsupported;
+                const packed_cols: usize = if (nvfp4) cols / 2 else cols;
+                if (loc.shape[2] != packed_cols) return error.BadShape;
+
+                var skey_buf: [192]u8 = undefined;
+                const skey = try std.fmt.bufPrint(&skey_buf, "{s}_scale", .{key});
+                const sloc = self.tensors.get(skey) orelse return error.MissingTensor;
+                const scale_cols: usize = if (nvfp4) cols / 16 else cols / 32;
+                const want_scale_dtype: []const u8 = if (nvfp4) "F8_E4M3" else "U8";
+                if (!std.mem.eql(u8, sloc.dtype, want_scale_dtype) or
+                    sloc.shape.len != 3 or sloc.shape[0] != loc.shape[0] or sloc.shape[1] != rows or sloc.shape[2] != scale_cols)
+                {
+                    return error.BadShape;
+                }
+
+                // NVFP4's per-expert global: every value carries `amax[expert] / outer_scale_denominator`.
+                var factor: f32 = 1.0;
+                var akey_buf: [224]u8 = undefined;
+                const akey = try std.fmt.bufPrint(&akey_buf, "{s}_amax", .{key});
+                if (nvfp4) {
+                    var dkey_buf: [224]u8 = undefined;
+                    const dkey = try std.fmt.bufPrint(&dkey_buf, "{s}_outer_scale_denominator", .{key});
+                    const aloc = self.tensors.get(akey) orelse return error.MissingTensor;
+                    const dloc = self.tensors.get(dkey) orelse return error.MissingTensor;
+                    if (!std.mem.eql(u8, aloc.dtype, "F32") or aloc.shape.len != 1 or aloc.shape[0] < expert + 1) return error.BadShape;
+                    if (!std.mem.eql(u8, dloc.dtype, "F32") or dloc.shape.len != 1 or dloc.shape[0] < 1) return error.BadShape;
+                    var a_raw: [4]u8 = undefined;
+                    var d_raw: [4]u8 = undefined;
+                    try self.readRange(aloc, @intCast(expert * 4), &a_raw);
+                    try self.readRange(dloc, 0, &d_raw);
+                    const amax = @as(f32, @bitCast(std.mem.readInt(u32, &a_raw, .little)));
+                    const denom = @as(f32, @bitCast(std.mem.readInt(u32, &d_raw, .little)));
+                    if (!std.math.isFinite(amax) or amax < 0 or !std.math.isFinite(denom) or denom <= 0) return error.NonFiniteSourceWeight;
+                    factor = amax / denom;
+                } else if (self.tensors.contains(akey)) {
+                    return error.UnexpectedQuantCompanion;
+                }
+
+                const w_len = rows * packed_cols;
+                const w_bytes = try allocator.alloc(u8, w_len);
+                defer allocator.free(w_bytes);
+                try self.readRange(loc, @intCast(expert * w_len), w_bytes);
+                const s_len = rows * scale_cols;
+                const s_bytes = try allocator.alloc(u8, s_len);
+                defer allocator.free(s_bytes);
+                try self.readRange(sloc, @intCast(expert * s_len), s_bytes);
+
+                for (0..out_dim) |r| {
+                    const stored: usize = if (!w13) r else if (role == .up) 2 * r + 1 else 2 * r;
+                    const w_row = w_bytes[stored * packed_cols ..][0..packed_cols];
+                    const s_row = s_bytes[stored * scale_cols ..][0..scale_cols];
+                    for (0..cols) |c| {
+                        const v: f32 = if (nvfp4) blk: {
+                            const byte = w_row[c / 2];
+                            const nib: u4 = @truncate(if (c % 2 == 0) byte & 0x0F else byte >> 4);
+                            const sc_raw = s_row[c / 16];
+                            if ((sc_raw & 0x80) != 0) return error.NonFiniteSourceWeight;
+                            // (e2m1 x block scale) x global, in that order — the reference's op order.
+                            break :blk e2m1Value(nib) * (try decodeFp8E4m3Byte(sc_raw)) * factor;
+                        } else blk: {
+                            break :blk (try decodeFp8E4m3Byte(w_row[c])) * (try ue8m0Scale(s_row[c / 32]));
+                        };
+                        if (!std.math.isFinite(v)) return error.NonFiniteSourceWeight;
+                        dst_public[c * out_dim + r] = v;
+                    }
+                }
             },
         }
     }
@@ -1056,4 +1170,208 @@ test "source: preadAllChunked stitches multi-chunk reads, handles >2 GiB sparse 
     var high_got: [sentinel.len]u8 = undefined;
     try preadAllChunked(sf.handle, &high_got, high_off, 5);
     try t.expectEqualSlices(u8, sentinel, &high_got);
+}
+
+test "source: inkling2 identifies from either spelling and classifies its trunk per the served pack" {
+    const t = std.testing;
+    try t.expectEqual(Arch.inkling2, try identifyConfigJson(t.allocator, "{\"model_type\":\"inkling2_loop\"}"));
+    try t.expectEqual(Arch.inkling2, try identifyConfigJson(t.allocator, "{\"text_config\":{\"model_type\":\"inkling2_loop_text\"}}"));
+    try t.expectEqualStrings("model.llm", Arch.inkling2.expertPrefix(false));
+    try t.expectEqualStrings("model.llm", Arch.inkling2.expertPrefix(true));
+    try t.expectEqual(@as(u32, 8), Arch.inkling2.defaultTrunkBits());
+    try t.expectEqual(@as(u32, 64), Arch.inkling2.defaultTrunkGroup());
+
+    // The affine rule's reach: embed, unembed and the split attention projections.
+    const embed = trunkSpecForTensor(.inkling2, "model.llm.embed.weight", "BF16", &.{ 201024, 2304 }, 8, 64);
+    try t.expectEqual(@as(u32, 64), embed.affine.group_size);
+    try t.expect(!embed.affine.override_in_config);
+    const wq = trunkSpecForTensor(.inkling2, "model.llm.layers.3.attn.wq_du.weight", "BF16", &.{ 3072, 2304 }, 8, 64);
+    try t.expectEqual(@as(u32, 8), wq.affine.bits);
+    try t.expectEqual(@as(u32, 64), wq.affine.group_size);
+    const embed128 = trunkSpecForTensor(.inkling2, "model.llm.unembed.weight", "BF16", &.{ 201024, 2304 }, 8, 128);
+    try t.expectEqual(@as(u32, 128), embed128.affine.group_size);
+    try t.expect(!embed128.affine.override_in_config);
+    const narrow = trunkSpecForTensor(.inkling2, "model.llm.layers.0.attn.wr_du.weight", "BF16", &.{ 384, 960 }, 8, 128);
+    try t.expectEqual(@as(u32, 64), narrow.affine.group_size);
+    try t.expect(narrow.affine.override_in_config);
+
+    // Everything the engine reads raw stays as stored.
+    const norm = trunkSpecForTensor(.inkling2, "model.llm.layers.0.attn_norm.weight", "BF16", &.{2304}, 8, 64);
+    try t.expect(norm == .retain_source);
+    const sconv = trunkSpecForTensor(.inkling2, "model.llm.layers.0.attn_sconv.weight", "BF16", &.{ 2304, 1, 4 }, 8, 64);
+    try t.expect(sconv == .retain_source);
+    const router = trunkSpecForTensor(.inkling2, "model.llm.layers.0.mlp.gate.weight", "BF16", &.{ 128, 2304 }, 8, 64);
+    try t.expect(router == .retain_source);
+    const sink = trunkSpecForTensor(.inkling2, "model.llm.layers.0.attn.attn_sink_proj.weight", "BF16", &.{ 24, 2304 }, 8, 64);
+    try t.expect(sink == .retain_source);
+    const visual = trunkSpecForTensor(.inkling2, "model.visual.blocks.0.attn.qkv.weight", "BF16", &.{ 4608, 2304 }, 8, 64);
+    try t.expect(visual == .retain_source);
+    const res_query = trunkSpecForTensor(.inkling2, "model.llm.attn_res.output_query", "F32", &.{2304}, 8, 64);
+    try t.expect(res_query == .retain_source);
+    const rel_proj = trunkSpecForTensor(.inkling2, "model.llm.layers.0.attn.rel_logits_proj.proj", "BF16", &.{ 16, 1024 }, 8, 64);
+    try t.expect(rel_proj == .retain_source);
+    const controller = trunkSpecForTensor(.inkling2, "model.llm.layers.6.controllers.attn.down_weight", "BF16", &.{ 2304, 4608 }, 8, 64);
+    try t.expect(controller == .retain_source);
+    const bias = trunkSpecForTensor(.inkling2, "model.llm.layers.0.mlp.gate.bias", "F32", &.{128}, 8, 64);
+    try t.expect(bias == .retain_source);
+}
+
+test "source: the inkling2 reader unpacks NVFP4 (amax/outer_scale_denominator) and MXFP8 experts with gate and up on row parity" {
+    const t = std.testing;
+    const io = t.io;
+    const hidden: usize = 64;
+    const inter: usize = 32;
+    const experts: usize = 2;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Tensor = struct { name: []const u8, dtype: []const u8, shape: []const usize, bytes: []u8 };
+    var tensors = std.ArrayList(Tensor).empty;
+    const add = struct {
+        list: *std.ArrayList(Tensor),
+        alloc: std.mem.Allocator,
+        fn put(self: @This(), name: []const u8, dtype: []const u8, shape: []const usize) ![]u8 {
+            var n: usize = 1;
+            for (shape) |d| n *= d;
+            // Shape dims count ELEMENTS; only the byte-wide dtypes below need no width.
+            const elem: usize = if (std.mem.eql(u8, dtype, "F32")) 4 else 1;
+            const buf = try self.alloc.alloc(u8, n * elem);
+            @memset(buf, 0);
+            try self.list.append(self.alloc, .{ .name = name, .dtype = dtype, .shape = shape, .bytes = buf });
+            return buf;
+        }
+    }{ .list = &tensors, .alloc = a };
+    const putF32 = struct {
+        fn put(buf: []u8, idx: usize, v: f32) void {
+            std.mem.writeInt(u32, buf[idx * 4 ..][0..4], @bitCast(v), .little);
+        }
+    }.put;
+
+    // Layer 0, NVFP4: fused w13 stores gate rows even and up rows odd; the global is
+    // amax[expert] / outer_scale_denominator per expert.
+    const w13n = try add.put("model.llm.layers.0.mlp.experts.w13_weight", "U8", &.{ experts, 2 * inter, hidden / 2 });
+    const s13n = try add.put("model.llm.layers.0.mlp.experts.w13_weight_scale", "F8_E4M3", &.{ experts, 2 * inter, hidden / 16 });
+    const a13n = try add.put("model.llm.layers.0.mlp.experts.w13_weight_amax", "F32", &.{experts});
+    const d13n = try add.put("model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator", "F32", &.{1});
+    const w2n = try add.put("model.llm.layers.0.mlp.experts.w2_weight", "U8", &.{ experts, hidden, inter / 2 });
+    const s2n = try add.put("model.llm.layers.0.mlp.experts.w2_weight_scale", "F8_E4M3", &.{ experts, hidden, inter / 16 });
+    const a2n = try add.put("model.llm.layers.0.mlp.experts.w2_weight_amax", "F32", &.{experts});
+    const d2n = try add.put("model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator", "F32", &.{1});
+    // Layer 1, MXFP8: E4M3 weights with UE8M0 scales per 32; no companions.
+    const w13m = try add.put("model.llm.layers.1.mlp.experts.w13_weight", "F8_E4M3", &.{ experts, 2 * inter, hidden });
+    const s13m = try add.put("model.llm.layers.1.mlp.experts.w13_weight_scale", "U8", &.{ experts, 2 * inter, hidden / 32 });
+    const w2m = try add.put("model.llm.layers.1.mlp.experts.w2_weight", "F8_E4M3", &.{ experts, hidden, inter });
+    const s2m = try add.put("model.llm.layers.1.mlp.experts.w2_weight_scale", "U8", &.{ experts, hidden, inter / 32 });
+    // Layer 2: MXFP8 carrying a stray amax — the reference decoder refuses that too.
+    const w13b = try add.put("model.llm.layers.2.mlp.experts.w13_weight", "F8_E4M3", &.{ experts, 2 * inter, hidden });
+    const s13b = try add.put("model.llm.layers.2.mlp.experts.w13_weight_scale", "U8", &.{ experts, 2 * inter, hidden / 32 });
+    const a13b = try add.put("model.llm.layers.2.mlp.experts.w13_weight_amax", "F32", &.{experts});
+
+    // e0 gate row0 over an E4M3 1.0/2.0 scale grid, global 2.0/0.5 = 4.0.
+    w13n[0] = 0x13;
+    w13n[8] = 0x02;
+    s13n[0] = 0x38;
+    s13n[1] = 0x40;
+    // e0 up row1 (stored odd): nibble 2 → 1.0.
+    w13n[1 * (hidden / 2)] = 0x22;
+    @memset(s13n[1 * (hidden / 16) ..][0..(hidden / 16)], 0x38);
+    // e1 gate row0: global 1.0/0.5 = 2.0.
+    w13n[(2 * inter) * (hidden / 2)] = 0x13;
+    s13n[(2 * inter) * (hidden / 16)] = 0x38;
+    putF32(a13n, 0, 2.0);
+    putF32(a13n, 1, 1.0);
+    putF32(d13n, 0, 0.5);
+    // e0 down row0: global 4.0/2.0 = 2.0.
+    w2n[0] = 0x31;
+    s2n[0] = 0x38;
+    putF32(a2n, 0, 4.0);
+    putF32(d2n, 0, 2.0);
+    // Layer 1 e0: gate c0 = 1.0, c32 = 2.0 × 2^3; up c0 = 0.5; down c0 = 2.0 × 2^-1.
+    w13m[0] = 0x38;
+    w13m[32] = 0x40;
+    s13m[0] = 127;
+    s13m[1] = 130;
+    w13m[1 * hidden] = 0x30;
+    s13m[2] = 127;
+    w2m[0] = 0x40;
+    s2m[0] = 126;
+    w13b[0] = 0x38;
+    s13b[0] = 127;
+    putF32(a13b, 0, 1.0);
+
+    var hdr = std.ArrayList(u8).empty;
+    try hdr.appendSlice(a, "{");
+    var at: u64 = 0;
+    for (tensors.items, 0..) |tn, i| {
+        if (i != 0) try hdr.append(a, ',');
+        try hdr.print(a, "{f}:{{\"dtype\":\"{s}\",\"shape\":[", .{ std.json.fmt(tn.name, .{}), tn.dtype });
+        for (tn.shape, 0..) |d, k| try hdr.print(a, "{s}{d}", .{ if (k == 0) "" else ",", d });
+        try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ at, at + tn.bytes.len });
+        at += tn.bytes.len;
+    }
+    try hdr.append(a, '}');
+    while (hdr.items.len % 8 != 0) try hdr.append(a, ' ');
+
+    var file_bytes = std.ArrayList(u8).empty;
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, hdr.items.len, .little);
+    try file_bytes.appendSlice(a, &len_buf);
+    try file_bytes.appendSlice(a, hdr.items);
+    for (tensors.items) |tn| try file_bytes.appendSlice(a, tn.bytes);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"inkling2_loop\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes.items });
+    var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+    defer src.deinit();
+
+    const gate0 = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(gate0);
+    const up0 = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(up0);
+    const down0 = try t.allocator.alloc(f32, inter * hidden);
+    defer t.allocator.free(down0);
+    try src.readExpertPublic(t.allocator, .inkling2, 0, false, .gate, 0, hidden, inter, gate0);
+    try src.readExpertPublic(t.allocator, .inkling2, 0, false, .up, 0, hidden, inter, up0);
+    try src.readExpertPublic(t.allocator, .inkling2, 0, false, .down, 0, inter, hidden, down0);
+    // dst[c * out + r]; NVFP4 value = (e2m1(nibble) x E4M3 block scale) x (amax / denominator).
+    try t.expectEqual(@as(f32, 6.0), gate0[0]);
+    try t.expectEqual(@as(f32, 2.0), gate0[inter]);
+    try t.expectEqual(@as(f32, 8.0), gate0[16 * inter]);
+    try t.expectEqual(@as(f32, 4.0), up0[0]);
+    try t.expectEqual(@as(f32, 1.0), down0[0]);
+    try t.expectEqual(@as(f32, 3.0), down0[hidden]);
+    const gate1 = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(gate1);
+    try src.readExpertPublic(t.allocator, .inkling2, 0, false, .gate, 1, hidden, inter, gate1);
+    try t.expectEqual(@as(f32, 3.0), gate1[0]);
+    try t.expectEqual(@as(f32, 1.0), gate1[inter]);
+
+    const gate_m = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(gate_m);
+    const up_m = try t.allocator.alloc(f32, hidden * inter);
+    defer t.allocator.free(up_m);
+    const down_m = try t.allocator.alloc(f32, inter * hidden);
+    defer t.allocator.free(down_m);
+    try src.readExpertPublic(t.allocator, .inkling2, 1, false, .gate, 0, hidden, inter, gate_m);
+    try src.readExpertPublic(t.allocator, .inkling2, 1, false, .up, 0, hidden, inter, up_m);
+    try src.readExpertPublic(t.allocator, .inkling2, 1, false, .down, 0, inter, hidden, down_m);
+    // MXFP8 value = E4M3(weight) x 2^(scale - 127).
+    try t.expectEqual(@as(f32, 1.0), gate_m[0]);
+    try t.expectEqual(@as(f32, 16.0), gate_m[32 * inter]);
+    try t.expectEqual(@as(f32, 0.5), up_m[0]);
+    try t.expectEqual(@as(f32, 1.0), down_m[0]);
+
+    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .inkling2, 7, false, .gate, 0, hidden, inter, gate0));
+    try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .inkling2, 0, false, .gate, experts, hidden, inter, gate0));
+    try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .inkling2, 1, false, .gate, 0, inter, hidden, gate0));
+    try t.expectError(error.ExpertIndexUnsupported, src.readExpertPublic(t.allocator, .inkling2, 0, true, .gate, 0, hidden, inter, gate0));
+    try t.expectError(error.UnexpectedQuantCompanion, src.readExpertPublic(t.allocator, .inkling2, 2, false, .gate, 0, hidden, inter, gate0));
+
+    try t.expectEqual(@as(f32, 1.0), try ue8m0Scale(127));
+    try t.expectEqual(@as(f32, 0x1p-127), try ue8m0Scale(0));
+    try t.expectError(error.NonFiniteSourceWeight, ue8m0Scale(255));
 }

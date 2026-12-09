@@ -323,6 +323,10 @@ pub const Collector = struct {
         const is = mlx.getShape(ids);
         if (xs.len != 2 or is.len != 2 or is[0] != xs[0] or xs[0] <= 0 or is[1] <= 0) return error.ImatrixBadShape;
         if (self.rows_tap) |*tap| if (tap.layer == layer) try self.keepRows(tap, x_rows, ids);
+        // Rows-only capture (the convert's Hessian, `path` empty): the usage statistics
+        // below feed the imatrix file alone — evaluating a [rows, E] count sheet and an
+        // outer product per window is dead GPU work the Hessian never reads.
+        if (self.path.len == 0) return;
         const cnt = try self.counts(ids, is[0], is[1]);
         defer _ = mlx.mlx_array_free(cnt);
         const slot = &self.layers[layer];

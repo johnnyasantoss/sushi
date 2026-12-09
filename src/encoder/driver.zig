@@ -43,6 +43,7 @@ pub const Info = struct {
     pack_abs: []const u8,
     source_dir_abs: []const u8,
     source_config: []const u8,
+    arch: source.Arch,
     geom: convert.Geometry,
     layers: u32,
     layer_full: []const bool,
@@ -225,7 +226,7 @@ fn pleLayer(text: std.json.ObjectMap) u32 {
     return @intCast(v.array.items[0].integer - 1);
 }
 
-pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers: u32) ![]bool {
+pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers: u32, arch: source.Arch) ![]bool {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_json, .{});
     defer parsed.deinit();
     const out = try allocator.alloc(bool, layers);
@@ -236,6 +237,18 @@ pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers:
         if (tc != .object) return error.SourceConfigInvalid;
         break :blk tc.object;
     } else parsed.value.object;
+    if (arch == .inkling2) {
+        // Inkling-2's config carries no layer_types: `local_layer_ids` marks the sliding layers,
+        // everything else (5, 11, 17, 23 in the real checkpoint) runs full attention.
+        const local = text.get("local_layer_ids") orelse return error.SourceConfigInvalid;
+        if (local != .array or local.array.items.len > layers) return error.SourceConfigInvalid;
+        @memset(out, true);
+        for (local.array.items) |v| {
+            if (v != .integer or v.integer < 0 or v.integer >= layers) return error.SourceConfigInvalid;
+            out[@intCast(v.integer)] = false;
+        }
+        return out;
+    }
     const types = text.get("layer_types") orelse return out;
     if (types != .array or types.array.items.len < layers) return error.SourceConfigInvalid;
     for (out, types.array.items[0..layers]) |*o, k| {
@@ -244,7 +257,7 @@ pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers:
     return out;
 }
 
-pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: *const source.SafetensorsSource) !Geometry {
+pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: *const source.SafetensorsSource, arch: source.Arch) !Geometry {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return error.SourceConfigInvalid;
     defer parsed.deinit();
     if (parsed.value != .object) return error.SourceConfigInvalid;
@@ -253,6 +266,17 @@ pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: 
         if (tc != .object) return error.SourceConfigInvalid;
         break :blk tc.object;
     } else root;
+    if (arch == .inkling2) {
+        // Routed experts under `n_routed_experts`/`intermediate_size`; the MTP head is the
+        // standalone `mtp.safetensors` sidecar, never index tensors, so `mtp` stays false.
+        return .{
+            .layers = @intCast(try textConfigInt(text, "num_hidden_layers")),
+            .experts = try textConfigInt(text, "n_routed_experts"),
+            .hidden = try textConfigInt(text, "hidden_size"),
+            .inter = try textConfigInt(text, "intermediate_size"),
+            .mtp = false,
+        };
+    }
     const mtp_layers: usize = if (text.get("mtp_num_hidden_layers")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
     var key: [128]u8 = undefined;
     const has_mtp = mtp_layers > 0 and src.tensors.contains(try std.fmt.bufPrint(&key, "mtp.layers.0.mlp.experts.gate_up_proj", .{}));
@@ -309,7 +333,7 @@ fn gptqRounds(bits: u32, overrides: []const pack.Override) bool {
 
 /// Names the first per-layer input file a run reads that is not there, before the run writes anything. A layer a
 /// resumed run keeps (its hidden boundary is ready and its shard is complete in `out`) reads none.
-fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src: *const source.SafetensorsSource, layers: u32, out: ?std.Io.Dir, calibrator: ?Calibrator, sink: ?Sink) !void {
+fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src: *const source.SafetensorsSource, arch: source.Arch, layers: u32, out: ?std.Io.Dir, calibrator: ?Calibrator, sink: ?Sink) !void {
     if (opts.fisher_dir == null and opts.target_boundaries == null) return;
     const cwd = std.Io.Dir.cwd();
     var layer: u32 = 0;
@@ -319,7 +343,7 @@ fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src
         if (!src.tensors.contains(probe)) continue;
         if (out) |dir| {
             const hidden_ready = if (calibrator) |c| c.ready(c.ctx, layer, layer + 1 == layers) else true;
-            if (hidden_ready and layerKept(allocator, io, dir, opts.trunk, layers, layer)) continue;
+            if (hidden_ready and layerKept(allocator, io, dir, opts.trunk, arch, layers, layer)) continue;
         }
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (opts.fisher_dir) |dir| {
@@ -353,10 +377,10 @@ fn headWritten(io: std.Io, dir: std.Io.Dir) bool {
 
 /// A layer a resume keeps. The re-rounded trunk adds its layer shard and, for the last layer, the head, which only
 /// that layer's advance writes.
-fn layerKept(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, trunk: TrunkMode, layers: u32, layer: u32) bool {
+fn layerKept(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, trunk: TrunkMode, arch: source.Arch, layers: u32, layer: u32) bool {
     var name_buf: [64]u8 = undefined;
     const name = shard.shardFileName(&name_buf, layer) catch return false;
-    if (!layerShardComplete(allocator, io, dir, name, shard.trunk_prefix, layer)) return false;
+    if (!layerShardComplete(allocator, io, dir, name, shard.prefixFor(arch), layer)) return false;
     if (trunk != .gptq) return true;
     return trunkWritten(io, dir, layer) and (layer + 1 < layers or headWritten(io, dir));
 }
@@ -483,7 +507,7 @@ pub fn run(
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
     const arch = try source.identifySourceDir(allocator, io, src_dir);
-    if (arch != .qwen4_exp) return error.ArchitectureNotConvertible;
+    if (arch != .qwen4_exp and arch != .inkling2) return error.ArchitectureNotConvertible;
     switch (opts.trunk) {
         .stored => if (opts.trunk_from == null) return error.TrunkFromMissing,
         .rtn => if (opts.trunk_from != null) return error.TrunkModeConflict,
@@ -501,7 +525,7 @@ pub fn run(
     defer src.deinit();
     const config_json = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20));
     defer allocator.free(config_json);
-    const geom = try readGeometry(allocator, config_json, &src);
+    const geom = try readGeometry(allocator, config_json, &src, arch);
 
     var ceiling = opts.rate;
     if (!encode.runnableRate(opts.rate) or !encode.searchable(opts.dec, opts.rate)) return error.RateUnsupported;
@@ -536,7 +560,7 @@ pub fn run(
         defer if (existing) |*d| d.close(io);
         // Pre-open check before writing anything; when resuming with a calibrator whose `ready` needs `prepare`,
         // a second pre-loop check right after `calibrator.prepare` verifies layers that lack a saved boundary.
-        try checkLayerInputs(allocator, io, opts, &src, geom.layers, existing, null, sink);
+        try checkLayerInputs(allocator, io, opts, &src, arch, geom.layers, existing, null, sink);
     }
 
     var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
@@ -590,7 +614,7 @@ pub fn run(
         }
     } else if (!progress.trunk_done) {
         say(sink, "trunk: writing affine {d}-bit shards", .{trunk_bits});
-        var trunk = try pack.writeQwenTrunk(allocator, io, out, &src, trunk_bits, trunk_group, perms);
+        var trunk = try pack.writeQwenTrunk(allocator, io, out, &src, trunk_bits, trunk_group, perms, arch);
         defer trunk.deinit();
         const stored = try allocator.alloc(OverrideJson, trunk.overrides.items.len);
         defer allocator.free(stored);
@@ -641,12 +665,12 @@ pub fn run(
         provenance_buf[provenance_len] = .{ "pin_pass", try std.fmt.bufPrint(&pin_buf, "{d}", .{opts.pin_pass}) };
         provenance_len += 1;
     }
-    const policy = convert.Policy{ .rate = opts.rate, .dec = opts.dec, .min_rows = opts.min_rows, .batch = opts.batch, .factor_precision = opts.factor_precision, .pin_pass = opts.pin_pass, .provenance = provenance_buf[0..provenance_len] };
+    const policy = convert.Policy{ .rate = opts.rate, .dec = opts.dec, .arch = arch, .min_rows = opts.min_rows, .batch = opts.batch, .factor_precision = opts.factor_precision, .pin_pass = opts.pin_pass, .provenance = provenance_buf[0..provenance_len] };
     const geometry = convert.Geometry{ .experts = geom.experts, .hidden = geom.hidden, .inter = geom.inter };
 
     var out_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const out_abs = out_abs_buf[0..try out.realPath(io, &out_abs_buf)];
-    const kinds = try layerKinds(allocator, config_json, geom.layers);
+    const kinds = try layerKinds(allocator, config_json, geom.layers, arch);
     defer allocator.free(kinds);
     if (calibrator) |c| {
         try c.prepare(c.ctx, .{
@@ -654,6 +678,7 @@ pub fn run(
             .pack_abs = out_abs,
             .source_dir_abs = opts.model_dir,
             .source_config = config_json,
+            .arch = arch,
             .geom = .{ .experts = geom.experts, .hidden = geom.hidden, .inter = geom.inter },
             .layers = geom.layers,
             .layer_full = kinds,
@@ -670,20 +695,23 @@ pub fn run(
             .target_in_run = opts.target_in_run,
             .trunk_gptq = opts.trunk == .gptq,
         });
-        if (opts.resuming) try checkLayerInputs(allocator, io, opts, &src, geom.layers, out, calibrator, sink);
+        if (opts.resuming) try checkLayerInputs(allocator, io, opts, &src, arch, geom.layers, out, calibrator, sink);
     }
 
     var layer: u32 = 0;
     var any_experts = false;
     while (layer < geom.layers) : (layer += 1) {
         var kb: [128]u8 = undefined;
-        const probe = try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer});
+        const probe = switch (arch) {
+            .inkling2 => try std.fmt.bufPrint(&kb, "model.llm.layers.{d}.mlp.experts.w13_weight", .{layer}),
+            else => try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer}),
+        };
         if (!src.tensors.contains(probe)) continue;
         any_experts = true;
         var name_buf: [64]u8 = undefined;
         const name = try shard.shardFileName(&name_buf, layer);
         const hidden_ready = if (calibrator) |c| c.ready(c.ctx, layer, layer + 1 == geom.layers) else true;
-        if (hidden_ready and layerKept(allocator, io, out, opts.trunk, geom.layers, layer)) {
+        if (hidden_ready and layerKept(allocator, io, out, opts.trunk, arch, geom.layers, layer)) {
             summary.layers_reused += 1;
             if (calibrator) |c| try c.done(c.ctx, layer, false, true);
             say(sink, "layer {d}: reused", .{layer});
@@ -760,6 +788,15 @@ pub fn run(
     if (opts.target_boundaries != null or opts.target_in_run) try extra.append(allocator, .{ "target", "compensated" });
     if (opts.trunk == .gptq) try extra.append(allocator, .{ "trunk", "gptq" });
     const base_config = if (served) |sv| sv.config else config_json;
+    if (arch == .inkling2) {
+        // The MTP head rides beside the pack as an unindexed sidecar: `copySidecars` skips
+        // .safetensors and indexing it would break the loader's standalone read, so it is
+        // copied only after the index is built.
+        if (src_dir.statFile(io, "mtp.safetensors", .{})) |_| {
+            try src_dir.copyFile("mtp.safetensors", out, "mtp.safetensors", io, .{});
+            say(sink, "mtp: copied as an unindexed sidecar", .{});
+        } else |_| {}
+    }
     const config = try pack.buildConfig(allocator, base_config, trunk_bits, trunk_group, overrides.items, ngram_spec, pack.expertQuant(opts.dec, k_text, extra.items));
     defer allocator.free(config);
     try out.writeFile(io, .{ .sub_path = ".config.json.tmp", .data = config });
@@ -841,12 +878,19 @@ const Fake = struct {
 
     fn prepare(ctx: *anyopaque, info: Info) anyerror!void {
         const self: *Fake = @ptrCast(@alignCast(ctx));
-        self.info = info;
         for (info.perms) |p| {
             const owned = if (p) |v| try std.testing.allocator.dupe(u32, v) else null;
             errdefer if (owned) |o| std.testing.allocator.free(o);
             try self.perms.append(std.testing.allocator, owned);
         }
+        // `run` frees `info.layer_full` when it returns, but the test reads this Info afterwards:
+        // keep an owned copy the deinit releases.
+        const copy = try std.testing.allocator.alloc(bool, info.layer_full.len);
+        @memcpy(copy, info.layer_full);
+        if (self.info) |old| std.testing.allocator.free(old.layer_full);
+        var owned = info;
+        owned.layer_full = copy;
+        self.info = owned;
     }
 
     fn ready(ctx: *anyopaque, layer: u32, _: bool) bool {
@@ -861,6 +905,7 @@ const Fake = struct {
         self.kinds.deinit(std.testing.allocator);
         for (self.perms.items) |p| if (p) |v| std.testing.allocator.free(v);
         self.perms.deinit(std.testing.allocator);
+        if (self.info) |info| std.testing.allocator.free(info.layer_full);
     }
 
     fn calibrator(self: *Fake) Calibrator {
@@ -910,6 +955,111 @@ pub fn tinyOptions(model_dir: []const u8, out_dir: []const u8, again: bool) Opti
         .trunk = .rtn,
         .pin_pass = encode.full_pin_pass,
     };
+}
+
+/// An Inkling-2-Mini stand-in: two layers (`local_layer_ids:[0]` slides, layer 1 runs full),
+/// hidden 128, intermediate 128, two routed experts stored the way the official checkpoint
+/// stores them — layer 0 NVFP4 (U8 nibbles + E4M3 scales + amax/denominator globals), layer 1
+/// MXFP8 — plus the trunk, vision and MTP sidecar the pack's rules are keyed on.
+pub fn writeTinyInkling2Source(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    const cfg =
+        \\{"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text","num_hidden_layers":2,"hidden_size":128,"intermediate_size":128,"n_routed_experts":2,"num_experts_per_tok":1,"local_layer_ids":[0],"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0}}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+    try dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+
+    const f32bytes = struct {
+        fn put(buf: []u8, idx: usize, v: f32) void {
+            std.mem.writeInt(u32, buf[idx * 4 ..][0..4], @bitCast(v), .little);
+        }
+    }.put;
+
+    // Layer 0, NVFP4: weights are U8 nibbles (any code decodes), scales are E4M3 1.0.
+    const w13n = try allocator.alloc(u8, 2 * (2 * 128) * (128 / 2));
+    defer allocator.free(w13n);
+    for (w13n, 0..) |*b, i| b.* = @truncate((i * 7 + 3) & 0xFF);
+    const s13n = try allocator.alloc(u8, 2 * (2 * 128) * (128 / 16));
+    defer allocator.free(s13n);
+    @memset(s13n, 0x38);
+    const a13n = try allocator.alloc(u8, 2 * 4);
+    defer allocator.free(a13n);
+    f32bytes(a13n, 0, 2.0);
+    f32bytes(a13n, 1, 1.0);
+    const d13n = try allocator.alloc(u8, 4);
+    defer allocator.free(d13n);
+    f32bytes(d13n, 0, 0.5);
+    const w2n = try allocator.alloc(u8, 2 * 128 * (128 / 2));
+    defer allocator.free(w2n);
+    for (w2n, 0..) |*b, i| b.* = @truncate((i * 5 + 1) & 0xFF);
+    const s2n = try allocator.alloc(u8, 2 * 128 * (128 / 16));
+    defer allocator.free(s2n);
+    @memset(s2n, 0x38);
+    const a2n = try allocator.alloc(u8, 2 * 4);
+    defer allocator.free(a2n);
+    f32bytes(a2n, 0, 4.0);
+    f32bytes(a2n, 1, 2.0);
+    const d2n = try allocator.alloc(u8, 4);
+    defer allocator.free(d2n);
+    f32bytes(d2n, 0, 2.0);
+
+    // Layer 1, MXFP8: E4M3 weights in [0.5, 0.875], UE8M0 scales 2^0/2^1.
+    const w13m = try allocator.alloc(u8, 2 * (2 * 128) * 128);
+    defer allocator.free(w13m);
+    for (w13m, 0..) |*b, i| b.* = 0x30 + @as(u8, @intCast(i & 7));
+    const s13m = try allocator.alloc(u8, 2 * (2 * 128) * (128 / 32));
+    defer allocator.free(s13m);
+    for (s13m, 0..) |*b, i| b.* = 127 + @as(u8, @intCast(i & 1));
+    const w2m = try allocator.alloc(u8, 2 * 128 * 128);
+    defer allocator.free(w2m);
+    for (w2m, 0..) |*b, i| b.* = 0x30 + @as(u8, @intCast(i & 7));
+    const s2m = try allocator.alloc(u8, 2 * 128 * (128 / 32));
+    defer allocator.free(s2m);
+    @memset(s2m, 127);
+
+    const specs = [_]pack.fixture.Spec{
+        // Trunk: the 2-D BF16 weights the affine rule covers, the ones it keeps as stored,
+        // and the vision tower the pack retains whole.
+        .{ .name = "model.llm.embed.weight", .dtype = "BF16", .shape = &.{ 128, 128 } },
+        .{ .name = "model.llm.embed_norm.weight", .dtype = "BF16", .shape = &.{128} },
+        .{ .name = "model.llm.norm.weight", .dtype = "BF16", .shape = &.{128} },
+        .{ .name = "model.llm.unembed.weight", .dtype = "BF16", .shape = &.{ 128, 128 } },
+        .{ .name = "model.llm.layers.0.attn.wq_du.weight", .dtype = "BF16", .shape = &.{ 128, 128 } },
+        .{ .name = "model.llm.layers.1.attn.wq_du.weight", .dtype = "BF16", .shape = &.{ 128, 128 } },
+        .{ .name = "model.llm.layers.0.attn_sconv.weight", .dtype = "BF16", .shape = &.{ 128, 1, 4 } },
+        .{ .name = "model.llm.layers.0.mlp.gate.weight", .dtype = "BF16", .shape = &.{ 2, 128 } },
+        .{ .name = "model.llm.layers.1.mlp.gate.weight", .dtype = "BF16", .shape = &.{ 2, 128 } },
+        .{ .name = "model.llm.middle_cycle_cross_pass_queries", .dtype = "F32", .shape = &.{ 2, 128 } },
+        .{ .name = "model.visual.blocks.0.attn.qkv.weight", .dtype = "BF16", .shape = &.{ 64, 128 } },
+        // Layer 0, NVFP4 expert blocks.
+        .{ .name = "model.llm.layers.0.mlp.experts.w13_weight", .dtype = "U8", .shape = &.{ 2, 256, 64 }, .payload = w13n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w13_weight_scale", .dtype = "F8_E4M3", .shape = &.{ 2, 256, 8 }, .payload = s13n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w13_weight_amax", .dtype = "F32", .shape = &.{2}, .payload = a13n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator", .dtype = "F32", .shape = &.{1}, .payload = d13n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w2_weight", .dtype = "U8", .shape = &.{ 2, 128, 64 }, .payload = w2n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w2_weight_scale", .dtype = "F8_E4M3", .shape = &.{ 2, 128, 8 }, .payload = s2n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w2_weight_amax", .dtype = "F32", .shape = &.{2}, .payload = a2n },
+        .{ .name = "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator", .dtype = "F32", .shape = &.{1}, .payload = d2n },
+        // Layer 1, MXFP8 expert blocks.
+        .{ .name = "model.llm.layers.1.mlp.experts.w13_weight", .dtype = "F8_E4M3", .shape = &.{ 2, 256, 128 }, .payload = w13m },
+        .{ .name = "model.llm.layers.1.mlp.experts.w13_weight_scale", .dtype = "U8", .shape = &.{ 2, 256, 4 }, .payload = s13m },
+        .{ .name = "model.llm.layers.1.mlp.experts.w2_weight", .dtype = "F8_E4M3", .shape = &.{ 2, 128, 128 }, .payload = w2m },
+        .{ .name = "model.llm.layers.1.mlp.experts.w2_weight_scale", .dtype = "U8", .shape = &.{ 2, 128, 4 }, .payload = s2m },
+    };
+    try pack.fixture.write(allocator, io, dir, &specs);
+
+    // The MTP sidecar: a standalone file outside the index, copied verbatim.
+    var mtp_hdr = std.ArrayList(u8).empty;
+    defer mtp_hdr.deinit(allocator);
+    try mtp_hdr.appendSlice(allocator, "{\"markov_head.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}}");
+    while (mtp_hdr.items.len % 8 != 0) try mtp_hdr.append(allocator, ' ');
+    var mtp_file = std.ArrayList(u8).empty;
+    defer mtp_file.deinit(allocator);
+    var mtp_len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &mtp_len, mtp_hdr.items.len, .little);
+    try mtp_file.appendSlice(allocator, &mtp_len);
+    try mtp_file.appendSlice(allocator, mtp_hdr.items);
+    try mtp_file.appendNTimes(allocator, 0, 32);
+    try dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = mtp_file.items });
 }
 
 pub fn tmpPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) ![]u8 {
@@ -1673,12 +1823,12 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
     defer src.deinit();
     var resume_opts = tinyOptions(model, out_path, true);
     resume_opts.target_boundaries = inputs;
-    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null);
+    try checkLayerInputs(t.allocator, io, resume_opts, &src, .qwen4_exp, 2, pack_dir, null, null);
     // When layer-0's shard is complete (layerKept == true) but calibrator.ready is false, pre-flight
     // must require layer 0's boundary/fisher file BEFORE run deletes layer-0.safetensors.
     var not_ready = Fake{ .not_ready_layer = 0 };
     defer not_ready.deinit();
-    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, not_ready.calibrator(), null));
+    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, .qwen4_exp, 2, pack_dir, not_ready.calibrator(), null));
     try pack_dir.deleteFile(io, "config.json");
     const arch = try source.identifySourceDir(t.allocator, io, src_dir);
     const target_key = try policyKey(t.allocator, resume_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
@@ -1696,9 +1846,9 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
     _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
 
     try pack_dir.deleteFile(io, "layer-1.safetensors");
-    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null));
+    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, .qwen4_exp, 2, pack_dir, null, null));
     try work.dir.writeFile(io, .{ .sub_path = "inputs/boundary-01.u16", .data = "x" });
-    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null);
+    try checkLayerInputs(t.allocator, io, resume_opts, &src, .qwen4_exp, 2, pack_dir, null, null);
 }
 
 test "driver: config.json's expert_quant carries every provenance key a shard does" {
@@ -1849,4 +1999,109 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
         energy += w * w;
     }
     try t.expect(energy > 0 and err / energy < 1e-4);
+}
+
+test "driver: a tiny Inkling-2 source becomes a pack of model.llm banks with a quantization-only config and the MTP sidecar unindexed" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const io = t.io;
+    var work = t.tmpDir(.{});
+    defer work.cleanup();
+    try work.dir.createDirPath(io, "src");
+    var src_dir = try work.dir.openDir(io, "src", .{});
+    defer src_dir.close(io);
+    try writeTinyInkling2Source(t.allocator, io, src_dir);
+    const model = try tmpPath(t.allocator, &work, "src");
+    defer t.allocator.free(model);
+    const out_path = try tmpPath(t.allocator, &work, "pack");
+    defer t.allocator.free(out_path);
+
+    var fake = Fake{};
+    defer fake.deinit();
+    const summary = try run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), fake.calibrator(), null);
+    try t.expectEqual(@as(usize, 2), summary.layers_written);
+    try t.expect(!summary.mtp_written);
+    const info = fake.info.?;
+    try t.expectEqual(source.Arch.inkling2, info.arch);
+    try t.expectEqual(@as(usize, 2), info.geom.experts);
+    try t.expectEqual(@as(usize, 128), info.geom.hidden);
+    try t.expectEqual(@as(usize, 128), info.geom.inter);
+    try t.expectEqual(@as(u32, 0), info.ple_layer);
+    try t.expect(info.ngram == null);
+    // local[0] slides, layer 1 runs full attention.
+    try t.expectEqualSlices(bool, &.{ false, true }, info.layer_full);
+
+    var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    for ([_][]const u8{ "config.json", "model.safetensors.index.json", "layer-0.safetensors", "layer-1.safetensors", "model-trunk-00000.safetensors", "tokenizer.json", "mtp.safetensors" }) |n| {
+        try pack_dir.access(io, n, .{});
+    }
+    try t.expectError(error.FileNotFound, pack_dir.access(io, "ngram_table.bin", .{}));
+    try t.expectError(error.FileNotFound, pack_dir.access(io, "mtp-0.safetensors", .{}));
+    try t.expectError(error.FileNotFound, pack_dir.access(io, progress_name, .{}));
+
+    const idx_raw = try pack_dir.readFileAlloc(io, "model.safetensors.index.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(idx_raw);
+    const idx = try std.json.parseFromSlice(std.json.Value, t.allocator, idx_raw, .{});
+    defer idx.deinit();
+    const wm = idx.value.object.get("weight_map").?.object;
+    try t.expectEqualStrings("layer-1.safetensors", wm.get("model.llm.layers.1.mlp.switch_mlp.up_proj.trellis").?.string);
+    try t.expectEqualStrings("layer-0.safetensors", wm.get("model.llm.layers.0.mlp.switch_mlp.down_proj.svh").?.string);
+    try t.expectEqualStrings("model-trunk-00000.safetensors", wm.get("model.llm.embed.scales").?.string);
+    try t.expectEqualStrings("model-trunk-00000.safetensors", wm.get("model.llm.norm.weight").?.string);
+    try t.expectEqualStrings("model-trunk-00000.safetensors", wm.get("model.visual.blocks.0.attn.qkv.weight").?.string);
+    // The MTP sidecar never enters the index; the source's expert blocks never enter the pack.
+    try t.expect(wm.get("markov_head.weight") == null);
+    try t.expect(wm.get("model.llm.layers.0.mlp.experts.w13_weight") == null);
+
+    const cfg_raw = try pack_dir.readFileAlloc(io, "config.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(cfg_raw);
+    const cfg = try std.json.parseFromSlice(std.json.Value, t.allocator, cfg_raw, .{});
+    defer cfg.deinit();
+    try t.expectEqualStrings("inkling2_loop", cfg.value.object.get("model_type").?.string);
+    // The trunk scheme is recorded under `quantization` only: inkling2's parse refuses a
+    // quantization_config object that is not its own EXL3 stamp.
+    try t.expect(cfg.value.object.get("quantization") != null);
+    try t.expect(cfg.value.object.get("quantization_config") == null);
+    const eq = cfg.value.object.get("expert_quant").?.object;
+    try t.expectEqualStrings("exl3", eq.get("format").?.string);
+    const parsed_eq = try api.parseExpertQuant(cfg.value.object);
+    try t.expectEqual(@as(u32, 32), parsed_eq.rate.n);
+    try t.expectEqual(format.Window.w12, parsed_eq.window);
+    try t.expectEqualStrings("sushi-encoder-test", eq.get("encoder").?.string);
+    const text = cfg.value.object.get("text_config").?.object;
+    try t.expectEqual(@as(i64, 2), text.get("num_hidden_layers").?.integer);
+    try t.expectEqual(@as(i64, 2), text.get("n_routed_experts").?.integer);
+
+    const trunk_raw = try pack_dir.readFileAlloc(io, "model-trunk-00000.safetensors", t.allocator, .limited(1 << 24));
+    defer t.allocator.free(trunk_raw);
+    var trunk_file = try st.parse(t.allocator, trunk_raw);
+    defer trunk_file.deinit(t.allocator);
+    const emb_w = trunk_file.tensors.get("model.llm.embed.weight").?;
+    try t.expectEqualStrings("U32", emb_w.dtype);
+    try t.expectEqualSlices(usize, &.{ 128, 32 }, emb_w.shape);
+    const emb_s = trunk_file.tensors.get("model.llm.embed.scales").?;
+    try t.expectEqualStrings("BF16", emb_s.dtype);
+    try t.expectEqualSlices(usize, &.{ 128, 2 }, emb_s.shape);
+    try t.expect(trunk_file.tensors.get("model.llm.layers.0.attn.wq_du.scales") != null);
+    for ([_][]const u8{ "model.llm.norm.weight", "model.llm.layers.0.mlp.gate.weight", "model.visual.blocks.0.attn.qkv.weight" }) |keep| {
+        try t.expectEqualStrings("BF16", trunk_file.tensors.get(keep).?.dtype);
+    }
+    try t.expectEqualStrings("F32", trunk_file.tensors.get("model.llm.middle_cycle_cross_pass_queries").?.dtype);
+    try t.expectEqualSlices(usize, &.{ 128, 1, 4 }, trunk_file.tensors.get("model.llm.layers.0.attn_sconv.weight").?.shape);
+    try t.expect(trunk_file.tensors.get("model.llm.layers.0.mlp.experts.w13_weight") == null);
+
+    const layer_raw = try pack_dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(1 << 24));
+    defer t.allocator.free(layer_raw);
+    var layer_file = try st.parse(t.allocator, layer_raw);
+    defer layer_file.deinit(t.allocator);
+    try t.expectEqualStrings("exl3", layer_file.metadata.get("format").?);
+    for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+        var key: [160]u8 = undefined;
+        const trellis = layer_file.tensors.get(try std.fmt.bufPrint(&key, "model.llm.layers.0.mlp.switch_mlp.{s}.trellis", .{proj})).?;
+        try t.expectEqualSlices(usize, &.{ 2, 8, 8, 32 }, trellis.shape);
+        try t.expectEqualSlices(usize, &.{ 2, 128 }, layer_file.tensors.get(try std.fmt.bufPrint(&key, "model.llm.layers.0.mlp.switch_mlp.{s}.suh", .{proj})).?.shape);
+        try t.expectEqualSlices(usize, &.{ 2, 128 }, layer_file.tensors.get(try std.fmt.bufPrint(&key, "model.llm.layers.0.mlp.switch_mlp.{s}.svh", .{proj})).?.shape);
+    }
+    try t.expectError(error.OutputNotEmpty, run(t.allocator, io, mlx.gpuStream(), tinyOptions(model, out_path, false), null, null));
 }

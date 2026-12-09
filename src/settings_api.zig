@@ -20,6 +20,7 @@ const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
 const model_load = @import("model_load.zig");
+const dflash_mod = @import("dflash.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
 const chat = @import("chat.zig");
@@ -87,6 +88,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "ctx_size")) return if (o.ctx_size) |v| .{ .integer = v } else null;
     if (eql(u8, name, "kv_quant")) return if (o.kv_quant) |v| .{ .string = v.wireName() } else null;
     if (eql(u8, name, "mtp")) return if (o.mtp) |v| .{ .bool = v } else null;
+    if (eql(u8, name, "drafter")) return if (o.drafter) |v| .{ .bool = v } else null;
     if (eql(u8, name, "memory_budget_gb")) return if (o.memory_budget_gb) |v| model_settings.tenthsJsonValue(v) else null;
     if (eql(u8, name, "ssd_budget_gb")) return if (o.ssd_budget_gb) |v| .{ .integer = v } else null;
     if (eql(u8, name, "ssd_prefetch")) return if (o.ssd_prefetch) |v| .{ .integer = v } else null;
@@ -120,6 +122,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .ctx_size = if (config.overrides.ctx > 0) config.overrides.ctx else null,
         .kv_quant = config.overrides.kv_quant,
         .mtp = config.overrides.mtp,
+        .drafter = config.overrides.drafter,
         .memory_budget_gb = if (config.overrides.memory_budget_tenths > 0) config.overrides.memory_budget_tenths else null,
         .ssd_budget_gb = if (config.overrides.ssd_budget_gb > 0) config.overrides.ssd_budget_gb else null,
         .ssd_prefetch = config.overrides.ssd_prefetch,
@@ -153,6 +156,9 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     var o: model_settings.Override = .{
         .kv_quant = bills_policy.kvCacheForLaunch(&bare, null).config,
         .mtp = model_load.mtpChoiceFor(null, &bare).on,
+        // The engine default beside the model files: the in-dir probe, which `dflash_by_flag` archs
+        // (Flash-Next) skip unless `drafter: true` asks; the row only offers where a sidecar ships.
+        .drafter = !arch_config.fact(&bare, "dflash_by_flag"),
         .ssd_prefetch = bare.ssdPrefetchPct(),
         .preserve_thinking = model_settings.default_preserve_thinking,
         .vision = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming)).on,
@@ -734,7 +740,8 @@ fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model
     return stubFitFrom(row, &sm, .{});
 }
 
-/// The facts only the pack's files hold, read for a loaded model as for a stub: its head, baked loop adapter, and for a stub its chat template.
+/// The facts only the pack's files hold, read for a loaded model as for a stub: its head, baked loop adapter, its
+/// DFlash2 sidecar, and for a stub its chat template.
 fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, override: model_settings.Override) void {
     var sm_buf: model_discovery.StubMeta = .{};
     const arch: []const u8 = if (row.loaded == null) blk: {
@@ -745,6 +752,7 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
         break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
     } else row.fit.arch;
     row.fit.mtp_head = model_load.packShipsMtpHead(io, allocator, arch, row.path);
+    row.fit.dflash_sidecar = packShipsDflashSidecar(io, allocator, row.path);
     if (row.fit.supports_loop) {
         const baked = loop_spec.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {
@@ -772,6 +780,14 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     var chat_config = chat.peekChatConfig(io, allocator, row.path, if (arch.len > 0) arch else null) catch return;
     defer chat_config.deinit();
     row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(&chat_config);
+}
+
+/// Does the pack ship a DFlash2 sidecar the loader's own in-dir probe would find (`dflash2/`, the legacy
+/// `drafter/`, or an arch's shipped folder)? The settings page offers `drafter` only where one loads.
+fn packShipsDflashSidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    const found = dflash_mod.resolveInDirDrafter(io, allocator, model_dir) orelse return false;
+    allocator.free(found);
+    return true;
 }
 
 /// An entry's row from what the registry holds; the caller holds its lock.
@@ -1139,13 +1155,13 @@ fn savesSsdTier(plan: Plan) bool {
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
 pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
+    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "drafter", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
     for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "drafter", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1165,7 +1181,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "drafter", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1906,6 +1922,40 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }
 
+test "settings api: an unloaded Inkling stub exposes its SSD budget setting" {
+    const t = testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/inkling2_loop.json") });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var row: ModelRow = .{ .id = "inkling", .path = path, .state = "unloaded", .bytes = 5, .index_complete = true };
+    row.fit.arch = "inkling2_loop";
+    row.fit = stubFit(io, t.allocator, &row);
+
+    try t.expect(row.fit.streams_experts);
+    try t.expect(model_settings.applies("ssd_budget_gb", row.fit));
+    try t.expect(!model_settings.applies("ssd_prefetch", row.fit));
+
+    // The pack ships no mtp.safetensors, so the MTP row stays hidden for it (the pack's own drafter is a
+    // DFlash2 sidecar), and with no dflash2/ beside the files the drafter key has nothing to switch.
+    readPackFacts(io, t.allocator, &row, .{});
+    try t.expect(!model_settings.applies("mtp", row.fit));
+    try t.expectEqualStrings("This pack ships no MTP head.", model_settings.unavailable("mtp", row.fit).?);
+    try t.expect(!row.fit.dflash_sidecar);
+    try t.expect(!model_settings.applies("drafter", row.fit));
+
+    // A dflash2/ folder the loader's own in-dir probe finds flips the sidecar fact; the key's reach then
+    // turns on the arch alone (`settingsFit.serves_dflash`).
+    try tmp.dir.createDirPath(io, "dflash2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dflash2/config.json", .data = "{\"architectures\":[\"DFlash2DraftModel\"],\"dflash_config\":{\"block_size\":8,\"mask_token_id\":7,\"target_layer_ids\":[1,3]}}" });
+    readPackFacts(io, t.allocator, &row, .{});
+    try t.expect(row.fit.dflash_sidecar);
+    try t.expectEqual(model_settings.applies("drafter", row.fit), row.fit.serves_dflash);
+}
+
 test "settings api: each model lists the limits its arch and pack put on its keys, and nothing for a key it does not constrain" {
     var file = try model_settings.parse(testing.allocator, "{}");
     defer file.deinit();
@@ -1944,6 +1994,45 @@ test "settings api: each model lists the limits its arch and pack put on its key
     try testing.expect(bare.get("kv_quant").?.object.get("disabled").?.bool);
     try testing.expect(bare.get("preserve_thinking").?.object.get("disabled").?.bool);
     try testing.expect(bare.get("ssd_prefetch") == null);
+}
+
+test "settings api: the drafter key is listed where the arch runs DFlash2 and the pack ships one, and disabled with the reason where either is missing" {
+    var file = try model_settings.parse(testing.allocator, "{}");
+    defer file.deinit();
+    const locks: model_settings.LaunchLocks = .{};
+    const rows = [_]ModelRow{
+        .{ .id = "served", .path = "/m/a", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "a", .streams_experts = false, .has_vision = false } },
+        .{ .id = "noround", .path = "/m/b", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "b", .streams_experts = false, .has_vision = false, .serves_dflash = false } },
+        .{ .id = "nopack", .path = "/m/c", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "c", .streams_experts = false, .has_vision = false, .dflash_sidecar = false } },
+    };
+    const body = try render(testing.allocator, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const models = parsed.value.object.get("models").?.array.items;
+
+    const keyIn = struct {
+        fn f(m: std.json.ObjectMap, name: []const u8) bool {
+            for (m.get("keys").?.array.items) |k| if (std.mem.eql(u8, k.string, name)) return true;
+            return false;
+        }
+    }.f;
+    // The row is offered outright where both facts hold: no limit entry, so nothing disables it.
+    try testing.expect(keyIn(models[0].object, "drafter"));
+    try testing.expect(models[0].object.get("limits").?.object.get("drafter") == null);
+    // An arch without the round, or a pack without a sidecar: out of `keys` (hidden normally, greyed in
+    // Advanced) and `disabled` with the sentence the page shows.
+    const why_of = struct {
+        fn f(m: std.json.ObjectMap) []const u8 {
+            return m.get("limits").?.object.get("drafter").?.object.get("why").?.string;
+        }
+    }.f;
+    try testing.expect(!keyIn(models[1].object, "drafter"));
+    try testing.expect(models[1].object.get("limits").?.object.get("drafter").?.object.get("disabled").?.bool);
+    try testing.expectEqualStrings("This model has no DFlash2 drafter.", why_of(models[1].object));
+    try testing.expect(!keyIn(models[2].object, "drafter"));
+    try testing.expect(models[2].object.get("limits").?.object.get("drafter").?.object.get("disabled").?.bool);
+    try testing.expectEqualStrings("This pack ships no DFlash2 drafter.", why_of(models[2].object));
 }
 
 test "settings api: a save the model cannot honour is refused with its reason, a removal never" {

@@ -284,6 +284,9 @@ pub const Override = struct {
     ctx_size: ?u32 = null,
     kv_quant: ?kv_quant.KVQuantConfig = null,
     mtp: ?bool = null,
+    /// The pack's DFlash2 sidecar: true loads it for this model, false never does (per-model
+    /// `--no-drafter`), null leaves the engine's own default (the in-dir probe, unless the arch is `dflash_by_flag`).
+    drafter: ?bool = null,
     /// Total RAM budget in tenths of GiB (`--memory-budget-gb`, e.g. 455 = 45.5 GiB).
     memory_budget_gb: ?u32 = null,
     ssd_budget_gb: ?u32 = null,
@@ -323,7 +326,7 @@ pub const Override = struct {
     loop_cd_ref: ?loop_spec.CdRef = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
+        return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.drafter == null and
             o.memory_budget_gb == null and o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
             o.vision == null and o.ds41_cooler == null and o.qwen_cooler == null and o.max_tokens == null and o.yarn_factor == null and o.expert_cache_bias == null and
             o.prefill_chunk_max == null and o.prefill_chunk_min == null and
@@ -383,6 +386,10 @@ fn fromValue(v: std.json.Value) Override {
     };
     if (obj.get("mtp")) |m| switch (m) {
         .bool => |b| o.mtp = b,
+        else => {},
+    };
+    if (obj.get("drafter")) |d| switch (d) {
+        .bool => |b| o.drafter = b,
         else => {},
     };
     if (obj.get("memory_budget_gb")) |g| if (parseMemoryBudgetJsonTenths(g)) |tenths| {
@@ -738,6 +745,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ctx_size", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
     .{ .name = "kv_quant", .kind = .choice, .choices = &.{ "off", "4", "6", "8" }, .normalize = kvQuantChoice },
     .{ .name = "mtp", .kind = .bool },
+    .{ .name = "drafter", .kind = .bool },
     .{ .name = "memory_budget_gb", .kind = .number, .min = 0.1, .max = 512, .max_decimals = 1 },
     .{ .name = "ssd_budget_gb", .kind = .int, .min = 1, .max = 512 },
     .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100 },
@@ -795,6 +803,10 @@ pub const Fit = struct {
     serves_mtp: bool = true,
     /// The pack ships that head.
     mtp_head: bool = true,
+    /// The arch runs DFlash2 rounds at all (its drafter `kinds` list `.dflash2`).
+    serves_dflash: bool = true,
+    /// The pack ships a DFlash2 sidecar beside the model files (`dflash2/` or `drafter/`).
+    dflash_sidecar: bool = true,
     /// The pack cannot load without streaming its experts.
     streaming_required: bool = false,
     /// The head survives a streamed load.
@@ -903,6 +915,11 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";
         if (!fit.mtp_head) return "This pack ships no MTP head.";
         if (fit.streaming_required and !fit.head_streams) return "This pack streams its experts, and its MTP head cannot run while they stream.";
+        return null;
+    }
+    if (eql(u8, key, "drafter")) {
+        if (!fit.serves_dflash) return "This model has no DFlash2 drafter.";
+        if (!fit.dflash_sidecar) return "This pack ships no DFlash2 drafter.";
         return null;
     }
     if (eql(u8, key, "preserve_thinking")) return if (fit.template_preserves_thinking) null else "This model's chat template has no preserve-thinking switch.";
@@ -1694,6 +1711,35 @@ test "model_settings: vision is a bool, anything else is unset" {
     try std.testing.expect(s.lookup("/m/c").isEmpty());
 }
 
+test "model_settings: drafter is a bool, and the key shows only where the arch runs DFlash2 and the pack ships one" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"drafter": false}, "/m/b": {"drafter": "on"}}
+    );
+    defer s.deinit();
+    try t.expectEqual(@as(?bool, false), s.lookup("/m/a").drafter);
+    try t.expect(!s.lookup("/m/a").isEmpty());
+    try t.expect(s.lookup("/m/b").isEmpty());
+
+    const base: Fit = .{ .arch = "x", .streams_experts = false, .has_vision = false };
+    try t.expect(applies("drafter", base));
+    try t.expect(limit("drafter", base).isEmpty());
+    var no_arch = base;
+    no_arch.serves_dflash = false;
+    try t.expect(!applies("drafter", no_arch));
+    try t.expectEqualStrings("This model has no DFlash2 drafter.", unavailable("drafter", no_arch).?);
+    var no_pack = base;
+    no_pack.dflash_sidecar = false;
+    try t.expect(!applies("drafter", no_pack));
+    try t.expectEqualStrings("This pack ships no DFlash2 drafter.", unavailable("drafter", no_pack).?);
+
+    // A save is honoured where the round and the sidecar both exist, refused with the reason where either is missing.
+    var buf: [160]u8 = undefined;
+    const edits = [_]Edit{.{ .key = "drafter", .value = .{ .bool = true } }};
+    try t.expect(refuseEdits(base, null, &edits, &buf) == null);
+    try t.expectEqualStrings("This model has no DFlash2 drafter.", refuseEdits(no_arch, null, &edits, &buf).?.why);
+}
+
 test "model_settings: validate takes the values the loader reads and names the rest" {
     const t = std.testing;
     const ok = [_]struct { k: []const u8, v: std.json.Value }{
@@ -1701,6 +1747,7 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "kv_quant", .v = .{ .string = "8" } },
         .{ .k = "kv_quant", .v = .{ .integer = 0 } },
         .{ .k = "mtp", .v = .{ .bool = false } },
+        .{ .k = "drafter", .v = .{ .bool = true } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 0 } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "off" } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "low" } },
@@ -1715,6 +1762,7 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "ctx_size", .v = .{ .integer = 0 } },
         .{ .k = "kv_quant", .v = .{ .string = "5" } },
         .{ .k = "mtp", .v = .{ .string = "on" } },
+        .{ .k = "drafter", .v = .{ .string = "on" } },
         .{ .k = "ssd_budget_gb", .v = .{ .integer = 513 } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 101 } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "med" } },

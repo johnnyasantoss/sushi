@@ -49,6 +49,8 @@ pub const Family = enum {
     glm5_next,
     hy_v4_flash,
     step5_vl,
+    qwen3_5,
+    inkling2_loop,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;

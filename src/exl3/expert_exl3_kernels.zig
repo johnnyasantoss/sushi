@@ -13,6 +13,10 @@ const src_f16 = @import("kernels_source_f16.zig");
 const src_i8 = @import("kernels_source_i8.zig");
 const src_fused = @import("kernels_source_fused.zig");
 
+const DOWN_FUSED_SOURCE = src_fused.DOWN_FUSED_SOURCE;
+const DECODE_MID_SOURCE = src_fused.DECODE_MID_SOURCE;
+const MID_SOURCE = src_f16.MID_SOURCE;
+
 comptime {
     std.debug.assert(std.mem.eql(c_int, &policy.GROUP_BUCKETS, &src_fused.GROUP_BUCKETS));
 }
@@ -1679,6 +1683,154 @@ pub fn indexedGemvCoopF16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_
     return out;
 }
 
+pub const Situ = struct { beta: f32, lin: f32 };
+
+/// The kernel-source spelling of a cap: always a decimal literal with the `f` suffix (`4` prints
+/// as `4.0f`; an integer-plus-`f` form is not a Metal literal).
+fn situCapLit(alloc: std.mem.Allocator, v: f32) ![]u8 {
+    const text = try std.fmt.allocPrint(alloc, "{d}", .{v});
+    defer alloc.free(text);
+    if (std.mem.indexOfAny(u8, text, ".eE") != null) return std.fmt.allocPrint(alloc, "{s}f", .{text});
+    return std.fmt.allocPrint(alloc, "{s}.0f", .{text});
+}
+
+/// `src` with its one `old` occurrence replaced by `new`; none or a second occurrence misses the
+/// anchor rather than rewriting a source that has drifted.
+fn situReplaceOnce(alloc: std.mem.Allocator, src: []const u8, old: []const u8, new: []const u8) ![]u8 {
+    const at = std.mem.indexOf(u8, src, old) orelse return error.SituSourceAnchor;
+    if (std.mem.indexOfPos(u8, src, at + old.len, old) != null) return error.SituSourceAnchor;
+    return std.mem.concat(alloc, u8, &.{ src[0..at], new, src[at + old.len ..] });
+}
+
+/// The mid stage with Inkling's SITU activation instead of SwiGLU, between the gate/up decode and
+/// the down projection: the sigmoid keeps reading the raw gate (`silu{k}` becomes
+/// `beta*tanh(g{k}/beta)*sig{k}`) and the product carries the soft-capped up branch
+/// (`h{k}` becomes `silu{k} * lin*tanh(u{k}/lin)`). The clampSwiglu replaceOnce loop, over the
+/// two lines all three mid sources spell identically.
+fn situSwiglu(alloc: std.mem.Allocator, src: []const u8, c: Situ) ![]u8 {
+    const beta = try situCapLit(alloc, c.beta);
+    defer alloc.free(beta);
+    const lin = try situCapLit(alloc, c.lin);
+    defer alloc.free(lin);
+    var out = try alloc.dupe(u8, src);
+    errdefer alloc.free(out);
+    for (0..4) |k| {
+        var old_buf: [48]u8 = undefined;
+        var new_buf: [160]u8 = undefined;
+        const old_s = try std.fmt.bufPrint(&old_buf, "const float silu{d} = g{d} * sig{d};", .{ k, k, k });
+        const new_s = try std.fmt.bufPrint(&new_buf, "const float silu{d} = {s} * tanh(g{d} / {s}) * sig{d};", .{ k, beta, k, beta, k });
+        const next = try situReplaceOnce(alloc, out, old_s, new_s);
+        alloc.free(out);
+        out = next;
+        const old_h = try std.fmt.bufPrint(&old_buf, "const float h{d} = silu{d} * u{d};", .{ k, k, k });
+        const new_h = try std.fmt.bufPrint(&new_buf, "const float h{d} = silu{d} * ({s} * tanh(u{d} / {s}));", .{ k, k, lin, k, lin });
+        const nxt = try situReplaceOnce(alloc, out, old_h, new_h);
+        alloc.free(out);
+        out = nxt;
+    }
+    return out;
+}
+
+/// One caps pair's compiled SITU mids: the fused mid+down's per-(codebook, window) slots (its
+/// source carries the codebook helpers, so it rows through `codebookKernel`'s own slot index) and
+/// the standalone decode/prefill mids, whose sources decode no trellis and need no header.
+/// Bounded like `rate_groups`' `mid_kernels[4]`: a fifth distinct pair has nowhere to land and
+/// errors rather than evicting a compiled kernel.
+const SituSlot = struct {
+    beta: u32 = 0,
+    lin: u32 = 0,
+    set: bool = false,
+    fused: kernel_src.KernelSlots = kernel_src.no_kernels,
+    decode_mid: ?mlx.mlx_fast_metal_kernel = null,
+    mid: ?mlx.mlx_fast_metal_kernel = null,
+};
+var situ_slots: [4]SituSlot = @splat(.{});
+
+fn situSlot(c: Situ) !*SituSlot {
+    const bb: u32 = @bitCast(c.beta);
+    const lb: u32 = @bitCast(c.lin);
+    const slot = for (&situ_slots) |*k| {
+        if (k.set and k.beta == bb and k.lin == lb) break k;
+        if (!k.set) break k;
+    } else return error.Exl3GroupMissing;
+    slot.set = true;
+    slot.beta = bb;
+    slot.lin = lb;
+    return slot;
+}
+
+/// The fused mid+down kernel for `c` under the active decode: `DOWN_FUSED_SOURCE` with the
+/// activation replaced — `codebookKernel` with a run-time name, since the caps only exist at run
+/// time. MLX keys a library by name, so the name spells the caps, codebook and window exactly as
+/// `codebookKernel`'s `base ++ cbSuffix ++ winSuffix` does (and the table a tabled one carries).
+fn situFusedKernel(c: Situ) !mlx.mlx_fast_metal_kernel {
+    const st = try situSlot(c);
+    const ins = [_][*:0]const u8{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    switch (active_decode.codebook) {
+        inline else => |cb| switch (active_decode.window) {
+            inline else => |win| {
+                const slot = &st.fused[kernel_src.slotRow(cb, false)][win.index()];
+                if (slot.*) |k| return k;
+                const alloc = std.heap.page_allocator;
+                const text = try situSwiglu(alloc, DOWN_FUSED_SOURCE, c);
+                defer alloc.free(text);
+                const src = try alloc.allocSentinel(u8, text.len, 0);
+                defer alloc.free(src);
+                @memcpy(src, text);
+                var base_buf: [64]u8 = undefined;
+                const base = try std.fmt.bufPrint(&base_buf, "sushi_exl3_down_fused_situ_{x}_{x}", .{ @as(u32, @bitCast(c.beta)), @as(u32, @bitCast(c.lin)) });
+                var name_buf: [96]u8 = undefined;
+                const name = if (cb.tabledHashMask())
+                    try std.fmt.bufPrint(&name_buf, "{s}{s}{s}_t{s}\x00", .{ base, kernel_src.cbSuffix(cb), kernel_src.winSuffix(win), codebook_tables.tables[active_decode.table.?].digest })
+                else
+                    try std.fmt.bufPrint(&name_buf, "{s}{s}{s}\x00", .{ base, kernel_src.cbSuffix(cb), kernel_src.winSuffix(win) });
+                return getNamedKernel(slot, @ptrCast(name.ptr), &ins, &outs, src, try kernel_src.withTableRows(alloc, cb, comptime kernel_src.codebookHelpers(cb, win)));
+            },
+        },
+    }
+}
+
+/// The standalone decode mid (`DECODE_MID_SOURCE`, no trellis in it, so no codebook header) with
+/// the SITU activation, named for its caps.
+fn situDecodeMidKernel(c: Situ) !mlx.mlx_fast_metal_kernel {
+    const st = try situSlot(c);
+    if (st.decode_mid == null) {
+        const alloc = std.heap.page_allocator;
+        const text = try situSwiglu(alloc, DECODE_MID_SOURCE, c);
+        defer alloc.free(text);
+        const src = try alloc.allocSentinel(u8, text.len, 0);
+        defer alloc.free(src);
+        @memcpy(src, text);
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "sushi_exl3_decode_mid_situ_{x}_{x}\x00", .{ st.beta, st.lin });
+        const ins = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
+        const outs = [_][*:0]const u8{"prepared"};
+        st.decode_mid = try getNamedKernel(&st.decode_mid, @ptrCast(name.ptr), &ins, &outs, src, "");
+    }
+    return st.decode_mid.?;
+}
+
+/// The prefill mid (`MID_SOURCE`, likewise headerless) with the SITU activation, named for its
+/// caps: what `midSwigluPrep`'s situ arm launches through the shared `midSwigluApply` config.
+fn situMidKernel(c: Situ) !mlx.mlx_fast_metal_kernel {
+    const st = try situSlot(c);
+    if (st.mid == null) {
+        const alloc = std.heap.page_allocator;
+        const text = try situSwiglu(alloc, MID_SOURCE, c);
+        defer alloc.free(text);
+        const src = try alloc.allocSentinel(u8, text.len, 0);
+        defer alloc.free(src);
+        @memcpy(src, text);
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "sushi_exl3_mid_situ_{x}_{x}\x00", .{ st.beta, st.lin });
+        const ins = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
+        const outs = [_][*:0]const u8{"yd"};
+        st.mid = try getNamedKernel(&st.mid, @ptrCast(name.ptr), &ins, &outs, src, "");
+    }
+    return st.mid.?;
+}
+
 pub fn downGemvFusedMid(
     s: mlx.mlx_stream,
     ig: mlx.mlx_array,
@@ -1691,6 +1843,32 @@ pub fn downGemvFusedMid(
     in_dim: c_int,
     out_dim: c_int,
     nslots: c_int,
+    situ: ?Situ,
+) !mlx.mlx_array {
+    const ins = [_][*:0]const u8{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = if (situ) |c|
+        try situFusedKernel(c)
+    else
+        try kernel_src.codebookKernel(&down_fused_kernel, "sushi_exl3_k4_down_fused", &ins, &outs, DOWN_FUSED_SOURCE);
+    return downFusedApply(s, ig, iu, trellis, svhg, svhu, suhd, slots, in_dim, out_dim, nslots, kernel);
+}
+
+/// The fused mid+down's config and one launch, whichever kernel the activation selected: the same
+/// `down_fused_cfgs` row either way (its key is the geometry, not the source).
+fn downFusedApply(
+    s: mlx.mlx_stream,
+    ig: mlx.mlx_array,
+    iu: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    svhg: mlx.mlx_array,
+    svhu: mlx.mlx_array,
+    suhd: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    in_dim: c_int,
+    out_dim: c_int,
+    nslots: c_int,
+    kernel: mlx.mlx_fast_metal_kernel,
 ) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
     const rate = try packedRate(tsh[tsh.len - 1]);
@@ -1713,9 +1891,6 @@ pub fn downGemvFusedMid(
         down_fused_cfgs.put(key, c);
         break :blk c;
     };
-    const ins = [_][*:0]const u8{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" };
-    const outs = [_][*:0]const u8{"y"};
-    const kernel = try kernel_src.codebookKernel(&down_fused_kernel, "sushi_exl3_k4_down_fused", &ins, &outs, src_fused.DOWN_FUSED_SOURCE);
     const ov = try applyOuts(s, kernel, &.{ ig, iu, trellis, svhg, svhu, suhd, slots }, cfg, 1);
     logFunnel(layout.funnel, rate.n, .fused_mid_down, mlx.mlx_array_dtype(ig));
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -2115,7 +2290,7 @@ pub fn moeSwigluFused(
     scores: mlx.mlx_array,
     out_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
-    return moeSwigluFusedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, null, null);
+    return moeSwigluFusedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, null, null, null);
 }
 
 pub fn decodeGroupFor(prepared: bool, hidden: c_int, inter: c_int, rows: c_int, nslots: c_int) c_int {
@@ -2152,6 +2327,7 @@ pub fn moeSwigluFusedWithShared(
     out_dtype: mlx.mlx_dtype,
     shared: ?mlx.mlx_array,
     shared_gate: ?mlx.mlx_array,
+    situ: ?Situ,
 ) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const ssh = mlx.getShape(slots);
@@ -2184,13 +2360,13 @@ pub fn moeSwigluFusedWithShared(
         try dumpAbsMax(s, inners[1], "iu");
     }
     const down_inner = if (prepared) blk: {
-        const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group);
+        const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group, situ);
         if (!prepared_mid_engaged) {
             prepared_mid_engaged = true;
             log.info("[exl3-decode] prepared mid engaged dtype=bfloat16 middle=f16 after down-input Hadamard\n", .{});
         }
         break :blk y;
-    } else try downGemvFusedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots);
+    } else try downGemvFusedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, situ);
     defer _ = mlx.mlx_array_free(down_inner);
     try stageEval(down_inner, "down_gemv");
     // The SwiGLU product and the down inner plane are the f16 stores that can
@@ -2308,7 +2484,9 @@ pub fn moePrefill(
     scores: mlx.mlx_array,
     topk: c_int,
     window_meta: ?bool,
+    situ: ?Situ,
 ) !mlx.mlx_array {
+    _ = situ;
     const xsh = mlx.getShape(x);
     const rows = xsh[0];
     const hidden = xsh[1];
@@ -2789,7 +2967,7 @@ pub fn moeFixture(alloc: std.mem.Allocator, c: MoeCase) !MoeFixture {
 
 pub fn moePrefillArm(s: mlx.mlx_stream, f: *const MoeFixture, topk: usize) !mlx.mlx_array {
     const a = f.arrays;
-    return moePrefill(s, a[8], a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], @intCast(topk), f.window_meta);
+    return moePrefill(s, a[8], a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], @intCast(topk), f.window_meta, null);
 }
 
 pub fn evalF16(s: mlx.mlx_stream, a: mlx.mlx_array, out: *mlx.mlx_array) ![*c]const f16 {
@@ -2987,7 +3165,17 @@ var prepared_mid_engaged: bool = false;
 
 pub var grouped_engaged: bool = false;
 
-fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int) !mlx.mlx_array {
+fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int, situ: ?Situ) !mlx.mlx_array {
+    const kernel = if (situ) |c|
+        try situDecodeMidKernel(c)
+    else
+        try getNamedKernel(&decode_mid_kernel, "sushi_exl3_decode_mid", &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, DECODE_MID_SOURCE, "");
+    return decodeMidApply(s, ig, iu, svhg, svhu, suhd, slots, dim, nslots, nsplit, kernel);
+}
+
+/// The decode mid's config and one launch, whichever kernel the activation selected: the same
+/// `decode_mid_cfgs` row either way (its key is the geometry, not the source).
+fn decodeMidApply(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int, kernel: mlx.mlx_fast_metal_kernel) !mlx.mlx_array {
     const key = DecodeMidKey{ .dim = dim, .nslots = nslots, .nsplit = nsplit };
     const cfg = decode_mid_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -3000,7 +3188,6 @@ fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svh
         decode_mid_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try getNamedKernel(&decode_mid_kernel, "sushi_exl3_decode_mid", &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src_fused.DECODE_MID_SOURCE, "");
     const outputs = try applyOuts(s, kernel, &.{ ig, iu, svhg, svhu, suhd, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var middle = mlx.mlx_array_new();
@@ -3009,9 +3196,9 @@ fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svh
     return middle;
 }
 
-fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, trellis: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, group_ask: c_int) !mlx.mlx_array {
+fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, trellis: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, group_ask: c_int, situ: ?Situ) !mlx.mlx_array {
     const nsplit: c_int = @intCast(pairSplitCountFor(out_dim));
-    const middle = try prepareDecodeMid(s, ig, iu, svhg, svhu, suhd, slots, in_dim, nslots, nsplit);
+    const middle = try prepareDecodeMid(s, ig, iu, svhg, svhu, suhd, slots, in_dim, nslots, nsplit, situ);
     defer _ = mlx.mlx_array_free(middle);
     const tsh = mlx.getShape(trellis);
     const rate = try packedRate(tsh[tsh.len - 1]);

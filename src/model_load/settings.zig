@@ -43,6 +43,7 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
         log.warn("[model-settings] kv_quant {s} ignored: {s}\n", .{ k.wireName(), why });
     };
     config.overrides.mtp = o.mtp;
+    config.overrides.drafter = o.drafter;
     config.overrides.memory_budget_tenths = o.memory_budget_gb orelse 0;
     config.overrides.ssd_budget_gb = o.ssd_budget_gb orelse 0;
     config.overrides.budget_settings_conflict = o.budget_conflict;

@@ -815,6 +815,15 @@ const test_domains = [_]TestDomain{
         .weight = 10,
     },
     .{
+        .name = "inkling2",
+        .root = "src/tests_inkling2.zig",
+        .scoped_arch = "inkling2",
+        .folders = &.{"inkling2"},
+        .compile_gib = 8,
+        .run_gib = 3,
+        .weight = 14,
+    },
+    .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
         .folders = &.{ "tensor", "tensor/plan" },
@@ -1011,7 +1020,7 @@ const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5" };
+const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5", "src/inkling2" };
 
 /// A test's model is its file's folder; the src root is shared.
 const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, exl3, enc };

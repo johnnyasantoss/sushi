@@ -22,6 +22,7 @@ const GiB = 2 ** 30;
 const KEYS = [
   { name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] },
   { name: 'mtp', type: 'bool' },
+  { name: 'drafter', type: 'bool' },
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
@@ -1343,7 +1344,7 @@ async function main() {
         assert.equal(await page.evaluate(() => document.getElementById('tip').firstChild.textContent), rows[0].label.tip, 'keyboard focus opens the tooltip');
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
-    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
+    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', drafter: '--drafter', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
       preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
@@ -1393,6 +1394,29 @@ async function main() {
           .concat(['tip', 'term'].map((k) => n.dataset[k]), n.getAttribute('aria-label'), n.title)).filter(Boolean).join('\n'));
         assert.doesNotMatch(words, /guess|conversation cache|conversation memory/i, 'no page says guess or Conversation cache');
       });
+    await scenario('the DFlash2 drafter row offers where the server lists it, outside the More settings fold', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'vision', 'drafter'];
+    } }, async ({ page }) => {
+      await page.waitForSelector(row('drafter'));
+      assert.equal(await page.textContent(`${row('drafter')} .lab [data-tip]`), 'DFlash2 drafter');
+      assert.equal(await page.$eval(row('drafter'), (el) => !!el.closest('details')), false, 'a COMMON row sits outside the fold');
+      assert.deepEqual(await page.$$eval(`${row('drafter')} .tri button`, (bs) => bs.map((b) => b.textContent)), ['Default', 'On', 'Off']);
+    });
+    await scenario('a model whose server offers no drafter shows no drafter row', { path: '/models#GLM-B' }, async ({ page }) => {
+      await page.waitForSelector(row('ctx_size'));
+      assert.equal(await page.locator(row('drafter')).count(), 0, 'the row appears only where the server lists the key');
+    });
+    await scenario('a drafter the pack cannot run is greyed with the server\'s reason', { path: '/models#Qwen-A', serverOpts: { limits: true }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'vision', 'drafter'];
+      s.state.models[0].limits = { drafter: { disabled: true, why: 'This pack ships no DFlash2 drafter.' } };
+    } }, async ({ page }) => {
+      await page.waitForSelector(row('drafter'));
+      const state = await page.$eval(row('drafter'), (el) => ({ locked: el.classList.contains('locked'),
+        help: el.querySelector('.help').textContent, off: [...el.querySelectorAll('.tri button')].every((b) => b.disabled) }));
+      assert.equal(state.locked, true, 'the row is greyed');
+      assert.equal(state.off, true, 'every segment is disabled');
+      assert.match(state.help, /ships no DFlash2 drafter/, 'the reason is the server\'s sentence');
+    });
     await scenario('a model\'s facts keep their engineering names', { path: '/models#Qwen-A' }, async ({ page }) => {
       await page.waitForSelector('.facts [data-tip]');
       const facts = await page.$$eval('.facts [data-tip]', (ns) => ns.map((n) => [n.textContent, n.dataset.term ?? '']));

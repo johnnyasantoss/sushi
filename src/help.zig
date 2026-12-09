@@ -54,10 +54,10 @@ const shared =
     \\                      it and takes the box rules).
     \\                      `sushi bench --help` for options
     \\  convert exl3        Convert a Qwen3.8-Flash-Next, MiMo-V2.6-Flash,
-    \\                      GLM-5.3-Flash, DeepSeek-V4.1-Flash, Hy4-Flash or
-    \\                      Step-5 source checkpoint into a Sushi pack (routed
-    \\                      experts as EXL3 / STQ). `sushi convert --help` for
-    \\                      options
+    \\                      Inkling-2-Mini, GLM-5.3-Flash, DeepSeek-V4.1-Flash,
+    \\                      Hy4-Flash or Step-5 source checkpoint into a Sushi
+    \\                      pack (routed experts as EXL3 / STQ).
+    \\                      `sushi convert --help` for options
     \\  repack <pack>       Rewrite an STQ pack in place into the
     \\                      pair-major layout. A shard is replaced only after
     \\                      its rewrite reads back equal; a cut-off run
@@ -278,7 +278,7 @@ const shared =
     \\  --wired-margin-gib <n>
     \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
     \\                        (default:
-    ++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
+++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
     \\                      LOSSY, streamed packs only (default: 0 = off,
     \\                        exact routing). A routed expert missing from the

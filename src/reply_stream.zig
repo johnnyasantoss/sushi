@@ -672,6 +672,16 @@ pub const ReplyStream = struct {
                 self.thought_style = .think;
                 stripped_opener = true;
                 opener_only_token = self.think_buf.items.len == 0;
+            } else if (std.mem.startsWith(u8, self.think_buf.items, think_tags.INKLING_THINKING_TAG)) {
+                var skip: usize = think_tags.INKLING_THINKING_TAG.len;
+                while (skip < self.think_buf.items.len and self.think_buf.items[skip] == '\n') skip += 1;
+                self.consumeThinkPrefix(skip);
+                self.skipped_think_open = true;
+                self.thought_style = .think;
+                stripped_opener = true;
+                opener_only_token = self.think_buf.items.len == 0;
+            } else if (!reply_over and self.think_buf.items.len < think_tags.INKLING_THINKING_TAG.len and std.mem.startsWith(u8, think_tags.INKLING_THINKING_TAG, self.think_buf.items)) {
+                // Partial Inkling thought opener, wait for the rest of the special token.
             } else if (self.cfg.reading.readsChannel() and self.think_buf.items.len >= 17 and std.mem.startsWith(u8, self.think_buf.items, "<|channel>thought")) {
                 var skip: usize = 17;
                 while (skip < self.think_buf.items.len and self.think_buf.items[skip] == '\n') skip += 1;

@@ -244,6 +244,19 @@ no `act_quant` on the way ([dsv41-arch](dsv41-arch.md#gaps-against-the-reference
   `--qwen-gdn 16`, `--tokens` other than 1, a missing budget.
 
 
+<a id="inkling-kld"></a>
+### Inkling-2
+
+No Inkling-2 teacher fixture exists, and the documented path cannot make one: `kld capture` takes the served weight loader,
+whose Inkling probe accepts only the two EXL3 bank grammars (the per-expert `mlp.experts.{E}.{gate,up,down}_proj.{trellis,suh,svh}`
+leaves or a converted pack's pre-stacked `mlp.switch_mlp.*` banks, `expert_store.zig`), while the original checkpoint's routed
+experts are NVFP4/MXFP8 `w13_weight`/`w2_weight` tensors that nothing outside `src/encoder/` reads. What has run for
+Inkling-2 is `kld capture` as a self-NLL and teacher-forced trajectory check — the pack scoring its own continuation
+([inkling2-arch](inkling2-arch.md)) — a health check, not a KLD-vs-teacher verdict, and the lossless-teacher rule
+below still forbids calling a quantized pack its own teacher. Until a teacher path exists, an Inkling pack's verdict is a
+smoke and behavior check: a degenerate repetition is a failure no KLD reading can yet quantify. Once a fixture exists, the
+reading rules here apply unchanged.
+
 ## Bundled four-prompt screen
 
 `--prompts standard4` uses four prompts compiled into the CLI: deterministic Python

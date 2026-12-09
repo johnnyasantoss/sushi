@@ -169,10 +169,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, cap: *captur
     if (!encode.validPinPass(opts.stq.pin_pass)) return error.PinPassUnsupported;
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
-    if (try source.identifySourceDir(allocator, io, src_dir) != .qwen4_exp) return error.ArchitectureNotConvertible;
+    const arch = try source.identifySourceDir(allocator, io, src_dir);
+    if (arch != .qwen4_exp) return error.ArchitectureNotConvertible;
     const source_config = try src_dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20));
     defer allocator.free(source_config);
-    const geom = try driver.readGeometry(allocator, source_config, cap.src);
+    const geom = try driver.readGeometry(allocator, source_config, cap.src, arch);
 
     var base = try cwd.openDir(io, opts.base_dir, .{ .iterate = true });
     defer base.close(io);
@@ -225,7 +226,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, cap: *captur
 
     var out_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const out_abs = out_abs_buf[0..try out.realPath(io, &out_abs_buf)];
-    const kinds = try driver.layerKinds(allocator, source_config, geom.layers);
+    const kinds = try driver.layerKinds(allocator, source_config, geom.layers, .qwen4_exp);
     defer allocator.free(kinds);
     var k_buf: [16]u8 = undefined;
     const c = cap.calibrator();
@@ -234,6 +235,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, cap: *captur
         .pack_abs = out_abs,
         .source_dir_abs = opts.model_dir,
         .source_config = source_config,
+        .arch = arch,
         .geom = .{ .experts = geom.experts, .hidden = geom.hidden, .inter = geom.inter },
         .layers = geom.layers,
         .layer_full = kinds,

@@ -1594,6 +1594,105 @@ pub fn metadataString(header: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else "";
 }
 
+pub fn fillWindow(fd: std.c.fd_t, window: []u8, start: u64, end: u64) !void {
+    var done: usize = 0;
+    while (start + done < end) {
+        const got = std.c.pread(fd, window[done..].ptr, window.len - done, @intCast(start + done));
+        if (got < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.FillReadFailed;
+        }
+        if (got == 0) return error.FillShortRead;
+        done += @intCast(got);
+    }
+}
+
+/// Reads byte ranges around the file cache (aligned `F_NOCACHE` reads into page-aligned scratch)
+/// and copies them out. A range longer than one chunk is split over `workers` threads, each
+/// reading its next chunk into its own scratch and copying it into place, so the SSD and the
+/// copies run in parallel. One instance per load: scratch is allocated on first use and reused.
+pub const ParallelReader = struct {
+    pub const default_chunk: usize = 16 << 20;
+    pub const default_workers: usize = 4;
+    const max_workers = 8;
+
+    allocator: std.mem.Allocator,
+    /// A multiple of the page size.
+    chunk: usize,
+    workers: usize,
+    scratch: [max_workers][]align(align_bytes) u8 = @splat(&.{}),
+
+    pub fn init(allocator: std.mem.Allocator, chunk: usize, workers: usize) ParallelReader {
+        return .{ .allocator = allocator, .chunk = chunk, .workers = std.math.clamp(workers, 1, max_workers) };
+    }
+
+    pub fn deinit(self: *ParallelReader) void {
+        for (&self.scratch) |*w| if (w.len != 0) {
+            self.allocator.free(w.*);
+            w.* = &.{};
+        };
+    }
+
+    fn window(self: *ParallelReader, slot: usize) ![]align(align_bytes) u8 {
+        if (self.scratch[slot].len == 0) self.scratch[slot] = try self.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(align_bytes), self.chunk);
+        return self.scratch[slot];
+    }
+
+    /// `dst.len` bytes of `fd` at `offset` into `dst`.
+    pub fn fill(self: *ParallelReader, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+        if (dst.len == 0) return;
+        var job: Job = .{ .reader = self, .fd = fd, .dst = dst, .offset = offset, .start = pageRoundDown(offset), .end = offset + dst.len };
+        job.aligned_end = pageRoundUp(job.end);
+        job.chunks = std.math.divCeil(u64, job.aligned_end - job.start, self.chunk) catch unreachable;
+        const workers: usize = @intCast(@min(self.workers, job.chunks));
+        for (0..workers) |slot| _ = try self.window(slot);
+        var threads: [max_workers]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |th| th.join();
+        for (1..workers) |slot| {
+            threads[spawned] = std.Thread.spawn(.{}, Job.run, .{ &job, slot }) catch break;
+            spawned += 1;
+        }
+        job.run(0);
+        for (threads[0..spawned]) |th| th.join();
+        spawned = 0;
+        if (job.failed.load(.acquire)) return job.failure;
+    }
+
+    const Job = struct {
+        reader: *ParallelReader,
+        fd: std.c.fd_t,
+        dst: []u8,
+        offset: u64,
+        start: u64,
+        end: u64,
+        aligned_end: u64 = 0,
+        chunks: u64 = 0,
+        next: std.atomic.Value(u64) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        failure: anyerror = error.FillReadFailed,
+
+        /// Claims chunks until none are left or a worker failed; `slot` is this worker's scratch.
+        fn run(self: *Job, slot: usize) void {
+            const scratch = self.reader.scratch[slot];
+            while (!self.failed.load(.acquire)) {
+                const k = self.next.fetchAdd(1, .monotonic);
+                if (k >= self.chunks) return;
+                const lo = self.start + k * self.reader.chunk;
+                const hi = @min(lo + self.reader.chunk, self.aligned_end);
+                fillWindow(self.fd, scratch[0..@intCast(hi - lo)], lo, @min(hi, self.end)) catch |err| {
+                    if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.failure = err;
+                    return;
+                };
+                const a = @max(lo, self.offset);
+                const b = @min(hi, self.end);
+                const n: usize = @intCast(b - a);
+                @memcpy(self.dst[@intCast(a - self.offset)..][0..n], scratch[@intCast(a - lo)..][0..n]);
+            }
+        }
+    };
+};
+
 /// One contiguous positioned read target for `IoPool` and `preadBatch`.
 pub const BatchRead = struct {
     fd: std.c.fd_t,
